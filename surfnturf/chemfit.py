@@ -28,26 +28,31 @@ from .field import (
     D_LP,
     N_HKNOTS,
     N_KNOTS,
-    OZ_DAMP,
     RH_CUT,
     RH_MIN,
     RHO_BULK,
     R_CUT,
     R_MIN,
-    BETA_CAV,
-    N_CAV_MAX,
+    _CTERM_AMIDE_CAPS,
+    _canon_aa_resname,
     ASUGrid,
     WaterFieldSpec,
     _bspline_weights,
-    _dg_dU_and_dz0,
+    _pullback_oz_and_pauli_to_Usol,
     _run_oz_and_pauli_forward,
     _unit_vec,
     fpart_grad_to_asu,
     softplus,
     solv_to_fpart,
 )
-from .bmob import MultiBRenderer, ReciprocalTarget, build_water_keep_mask_asu
-from .hydrogens import D_NH_SP2, D_OH, _sp2_bisector, _sp2_nh2, complete_conformer_hydrogens
+from .accel import (
+    get_backend,
+    ensure_omp_lib,
+    accel_calc_fcalc,
+    accel_local_asu_fields,
+)
+from .bmob import MultiBRenderer, ReciprocalTarget, build_water_keep_mask_asu, load_ensemble_with_bfac
+from .hydrogens import D_CH_AR, D_NH_SP2, D_OH, _sp2_bisector, _sp2_nh2, _unpack_atom_rec, complete_conformer_hydrogens
 
 
 CHEM_KNOB_NAMES = (
@@ -68,7 +73,7 @@ class CrystalChemAdapter:
         self.theta_base = np.asarray(theta_base, dtype=np.float64).copy()
         self.n_knobs = 6
 
-        w_pmf0, logit_alpha0, v_oz0, w_tet0, w_epol0, w_hpol0, _ = spec.unpack_all(self.theta_base)
+        w_pmf0, logit_alpha0, v_oz0, w_tet0, w_epol0, w_hpol0, w_cage0, _, _ = spec.unpack_ext(self.theta_base)
         W0 = w_pmf0.reshape(spec.n_types, N_KNOTS)
         W_neg = np.minimum(W0, 0.0)
 
@@ -100,6 +105,7 @@ class CrystalChemAdapter:
         self.w_hpol0 = w_hpol0.copy() if (spec.use_hpol and w_hpol0 is not None) else None
         self.v_oz0 = v_oz0.copy() if (spec.use_oz and v_oz0 is not None) else None
         self.w_tet0 = w_tet0.copy() if (spec.use_tet_oz and w_tet0 is not None) else None
+        self.w_cage0 = w_cage0.copy() if (spec.use_cage and w_cage0 is not None) else None
         self.has_alpha = bool(spec.use_langmuir and logit_alpha0 is not None)
         self.B5_pmf = np.column_stack([
             w_pmf0,
@@ -126,6 +132,9 @@ class CrystalChemAdapter:
             for i0 in range(0, n_rows, step):
                 i1 = min(i0 + step, n_rows)
                 U5[i0:i1] = Phi32[i0:i1].astype(np.float64) @ self.B5_pmf
+
+        if self.w_cage0 is not None and getattr(ds, "Cage_feats_2d", None) is not None:
+            U5[:, 0] = U5[:, 0] + (ds.Cage_feats_2d @ self.w_cage0)
 
         rh0 = None
         if self.w_hpol0 is not None:
@@ -215,12 +224,38 @@ def _it92_form_factor(elem_symbol: str, stol2: np.ndarray) -> np.ndarray:
 def _calc_atom_list_fcalc(cell: gemmi.UnitCell, sg: gemmi.SpaceGroup, hkl: np.ndarray,
                           stol2: np.ndarray, atom_specs, ff_cache: dict) -> np.ndarray:
     """Exact crystallographic IT92 structure factor sum for a small list of `(xyz_cart, elem, biso, occ)` atoms."""
-    if not atom_specs:
+    if not atom_specs or len(hkl) == 0:
         return np.zeros(len(hkl), dtype=np.complex128)
     F_mat = np.array(cell.frac.mat.tolist(), dtype=np.float64)
     ops = [(np.array(op.rot, dtype=np.float64) / op.DEN, np.array(op.tran, dtype=np.float64) / op.DEN)
            for op in sg.operations()]
     H = np.asarray(hkl, dtype=np.float64)
+    bk = get_backend()
+    if bk != "python":
+        n_atoms = len(atom_specs)
+        n_ops = len(ops)
+        elem_to_row = {}
+        ff_rows = []
+        atom_elem = np.empty(n_atoms, dtype=np.int32)
+        atom_biso = np.empty(n_atoms, dtype=np.float64)
+        atom_occ = np.empty(n_atoms, dtype=np.float64)
+        xr_all = np.empty((n_atoms, n_ops, 3), dtype=np.float64)
+        for a_i, (xyz_c, elem, biso, occ) in enumerate(atom_specs):
+            el = "H" if elem.strip().upper() == "D" else elem.strip().upper()
+            if el not in ff_cache:
+                ff_cache[el] = _it92_form_factor(el, stol2)
+            if el not in elem_to_row:
+                elem_to_row[el] = len(ff_rows)
+                ff_rows.append(ff_cache[el])
+            atom_elem[a_i] = elem_to_row[el]
+            atom_biso[a_i] = float(biso)
+            atom_occ[a_i] = float(occ)
+            xf = F_mat @ np.asarray(xyz_c, dtype=np.float64)
+            for op_i, (R_op, t_op) in enumerate(ops):
+                xr_all[a_i, op_i] = R_op @ xf + t_op
+        ff_table = np.vstack(ff_rows)
+        return accel_calc_fcalc(H, stol2, xr_all, ff_table, atom_elem, atom_biso, atom_occ, n_ops, bk)
+
     out = np.zeros(len(H), dtype=np.complex128)
     twopi_i = 2j * math.pi
     for xyz_c, elem, biso, occ in atom_specs:
@@ -318,6 +353,12 @@ def _local_asu_fields(grid: ASUGrid, tree_pts: cKDTree, local_atoms, n_types: in
     if len(SX) == 0:
         return empty_o, empty_h, empty_st
     St = typ[Si]
+    if get_backend() != "python":
+        fast_res = accel_local_asu_fields(grid, SX, St, int(n_types), bool(include_hpol))
+        if fast_res is not None:
+            return fast_res
+    if tree_pts is None:
+        tree_pts = cKDTree(grid.asu_xyz)
     nb = tree_pts.query_ball_point(SX, R_CUT)
     lens = np.array([len(x) for x in nb], dtype=np.int32)
     if lens.sum() == 0:
@@ -442,71 +483,174 @@ class ChemicalSiteBasis:
         return gz
 
 
+def _dihedral_deg_np(p0, p1, p2, p3) -> float:
+    b0 = np.asarray(p0, dtype=np.float64) - np.asarray(p1, dtype=np.float64)
+    b1 = np.asarray(p2, dtype=np.float64) - np.asarray(p1, dtype=np.float64)
+    b2 = np.asarray(p3, dtype=np.float64) - np.asarray(p2, dtype=np.float64)
+    n1 = float(np.linalg.norm(b1))
+    if n1 < 1e-8:
+        return 0.0
+    b1u = b1 / n1
+    v = b0 - float(np.dot(b0, b1u)) * b1u
+    w = b2 - float(np.dot(b2, b1u)) * b1u
+    return float(np.degrees(np.arctan2(float(np.dot(np.cross(b1u, v), w)), float(np.dot(v, w)))))
+
+
 def build_chemical_site_basis(
     pdb_path: str,
     grid: ASUGrid,
     spec: WaterFieldSpec,
     hkl: np.ndarray = None,
     d_hkl: np.ndarray = None,
-    site_families=("asn_gln", "his", "asp_glu", "hydroxyl"),
+    site_families=("asn_gln", "his", "asp_glu", "hydroxyl", "cterm"),
     max_sites: int = 160,
+    completed_confs=None,
+    member_weights: np.ndarray = None,
+    nconf: int = 32,
+    complete_h: bool = True,
 ) -> ChemicalSiteBasis:
-    """Enumerate single-conformer `ASN/GLN`, `HIS`, `ASP/GLU`, and `SER/THR/TYR` sites and precompute sparse deltas.
+    """Enumerate single- and multi-altloc `ASN/GLN`, `HIS` (tautomers + 180-deg ring flips), `ASP/GLU`,
+    `SER/THR/TYR`, and C-terminal `COO- <-> -CONH2` sites and precompute exact per-conformer sparse deltas.
 
     Priors `log_prior` are computed strictly from macromolecular solute coordinates and crystal contacts (ZERO `f_obs`
     access), guaranteeing zero leakage into `work_val` or `R_free`.
     """
     n_pmf = spec.n_pmf
     n_hpol = spec.n_hpol
-    if not os.path.isfile(str(pdb_path)) or spec.n_types < 10:
+    if (completed_confs is None and not os.path.exists(str(pdb_path))) or spec.n_types < 10:
         return ChemicalSiteBasis([], [], n_pmf, n_hpol)
 
-    st = gemmi.read_structure(str(pdb_path))
-    if len(st) == 0:
+    from .io import _sample_structure_for_target
+    st = _sample_structure_for_target(str(pdb_path)) if os.path.exists(str(pdb_path)) else None
+    if st is not None and len(st) == 0:
         return ChemicalSiteBasis([], [], n_pmf, n_hpol)
 
-    # Collect all solute polar O/N and run complete_conformer_hydrogens once so state-0 H positions
-    # match load_ensemble_with_bfac / build_asu_features to machine precision!
-    pol_xyz = []
+    if completed_confs is None or member_weights is None:
+        _, _, wts_loaded, completed_confs = load_ensemble_with_bfac(
+            str(pdb_path), nconf=int(nconf), two_type_heavy_only=False,
+            use_lp=spec.use_lp, complete_h=bool(complete_h), return_raw_conformers=True,
+        )
+        mw = np.asarray(wts_loaded, dtype=np.float64)
+    else:
+        mw = np.asarray(member_weights, dtype=np.float64)
+    M = len(completed_confs)
+    if M == 0:
+        return ChemicalSiteBasis([], [], n_pmf, n_hpol)
+
+    # Inspect input structure for explicit H presence (so IT92 Delta F_calc matches target.f_calc) and occupancy-weighted
+    # polar O/N/S environment (preventing 16x overcounting on 16-altloc models like 1aho_best_so_far)
     pdb_has_explicit_h = False
-    raw_conf_recs = []
-    for ch_idx, ch in enumerate(st[0]):
-        ch_id = ch.name.strip() or f"#{ch_idx}"
-        for r in ch:
-            if r.name.strip().upper() in ("HOH", "WAT", "DOD"):
-                continue
-            ic_id = r.seqid.icode.strip() if r.seqid.icode != "\0" else ""
-            for a in r:
-                if a.occ <= 0.0:
-                    continue
-                el_u = a.element.name.strip().upper()
-                if el_u in ("H", "D"):
-                    pdb_has_explicit_h = True
-                elif el_u in ("O", "N", "S"):
-                    pol_xyz.append([a.pos.x, a.pos.y, a.pos.z])
-                if a.altloc == "\0" or not a.altloc.strip():
-                    raw_conf_recs.append((
-                        int(r.seqid.num), r.name.strip().upper(), a.name.strip().upper(),
-                        el_u, [a.pos.x, a.pos.y, a.pos.z], ch_id, ic_id
-                    ))
-    completed_recs = complete_conformer_hydrogens(raw_conf_recs)
-    comp_h_by_res = {}
-    for rec in completed_recs:
-        if rec[3] in ("H", "D"):
-            rkey = (rec[5], int(rec[0]), rec[6], rec[1])
-            comp_h_by_res.setdefault(rkey, {})[rec[2].strip().upper()] = np.asarray(rec[4], dtype=np.float64)
-    pol_arr = np.asarray(pol_xyz, dtype=np.float64).reshape(-1, 3)
-    sym_pol, _ = grid.sym_expand(pol_arr, cutoff_A=4.0, dedup_self=True) if len(pol_arr) else (np.zeros((0, 3)), None)
-    tree_pol = cKDTree(sym_pol) if len(sym_pol) else None
-    tree_pts = cKDTree(grid.asu_xyz)
+    explicit_h_by_res = {}
+    pol_xyz = []
+    pol_occ = []
+    pol_ruid = []
+    res_uid_map = {}
 
+    def _get_ruid(ch_s: str, seq_i: int, ic_s: str) -> int:
+        rk = (ch_s, int(seq_i), ic_s)
+        if rk not in res_uid_map:
+            res_uid_map[rk] = len(res_uid_map) + 1
+        return res_uid_map[rk]
+
+    if st is not None and not os.path.isdir(str(pdb_path)):
+        for ch_idx, ch in enumerate(st[0]):
+            ch_id = ch.name.strip() or f"#{ch_idx}"
+            for r in ch:
+                rn_u = r.name.strip().upper()
+                if rn_u in ("HOH", "WAT", "DOD"):
+                    continue
+                ic_id = r.seqid.icode.strip() if r.seqid.icode != "\0" else ""
+                ruid = _get_ruid(ch_id, int(r.seqid.num), ic_id)
+                for a in r:
+                    if a.occ <= 0.0:
+                        continue
+                    el_u = a.element.name.strip().upper()
+                    an_u = a.name.strip().upper()
+                    if el_u in ("H", "D"):
+                        pdb_has_explicit_h = True
+                        explicit_h_by_res.setdefault((ch_id, int(r.seqid.num), ic_id), set()).add(an_u)
+                    elif el_u in ("O", "N", "S"):
+                        pol_xyz.append([a.pos.x, a.pos.y, a.pos.z])
+                        pol_occ.append(min(float(a.occ), 1.0))
+                        pol_ruid.append(ruid)
+    else:
+        for m_i, cf in enumerate(completed_confs):
+            wm = float(mw[m_i])
+            for rec in cf:
+                rseq, rname_r, aname_r, elem_r, pos_r, _b_r, ch_id, ic_id = _unpack_atom_rec(rec)
+                if rname_r.strip().upper() in ("HOH", "WAT", "DOD"):
+                    continue
+                el_u = elem_r.strip().upper()
+                if el_u in ("O", "N", "S"):
+                    pol_xyz.append(list(pos_r))
+                    pol_occ.append(wm)
+                    pol_ruid.append(_get_ruid(ch_id, int(rseq), ic_id))
+
+    # Build space-group-expanded polar neighbor tree tracking identity-image vs crystal-symmetry-mate origin
+    if pol_xyz:
+        pol_arr = np.asarray(pol_xyz, dtype=np.float64).reshape(-1, 3)
+        occ_arr = np.asarray(pol_occ, dtype=np.float64)
+        ruid_arr = np.asarray(pol_ruid, dtype=np.int32)
+        sym_pts, sym_occ, sym_ruid, sym_is_id = [], [], [], []
+        f_pol = pol_arr @ grid.F.T
+        m_vec = grid.f_row_norms * 4.25
+        k_max = [int(math.ceil(float(m_vec[a]))) for a in range(3)]
+        shifts = np.stack(
+            np.meshgrid(
+                np.arange(-k_max[0], k_max[0] + 1, dtype=np.float64),
+                np.arange(-k_max[1], k_max[1] + 1, dtype=np.float64),
+                np.arange(-k_max[2], k_max[2] + 1, dtype=np.float64),
+                indexing="ij",
+            ),
+            axis=-1,
+        ).reshape(-1, 3)
+        lo, hi = -m_vec[None, :], 1.0 + m_vec[None, :]
+        for op in grid.ops:
+            R = np.array(op.rot, dtype=np.float64) / op.DEN
+            t = np.array(op.tran, dtype=np.float64) / op.DEN
+            is_rot_id = bool(np.all(np.abs(R - np.eye(3)) < 1e-9))
+            g0 = f_pol @ R.T
+            g = g0 + t
+            g_wrap = g - np.floor(g)
+            wrap_shift = np.rint(g - g_wrap)
+            for s in shifts:
+                h = g_wrap + s
+                m_in = np.all((h >= lo) & (h < hi), axis=1)
+                if np.any(m_in):
+                    idx_in = np.nonzero(m_in)[0]
+                    # Exact check whether h[idx_in] equals unshifted identity image f_pol[idx_in]
+                    is_self_copy = is_rot_id & (np.sum((h[idx_in] - f_pol[idx_in]) ** 2, axis=1) < 1e-10)
+                    sym_pts.append(h[idx_in] @ grid.O.T)
+                    sym_occ.append(occ_arr[idx_in])
+                    sym_ruid.append(ruid_arr[idx_in])
+                    sym_is_id.append(is_self_copy)
+        if sym_pts:
+            sym_pol = np.vstack(sym_pts)
+            sym_pol_occ = np.concatenate(sym_occ)
+            sym_pol_ruid = np.concatenate(sym_ruid)
+            sym_pol_self_img = np.concatenate(sym_is_id)
+            tree_pol = cKDTree(sym_pol)
+        else:
+            sym_pol = np.zeros((0, 3))
+            sym_pol_occ = np.zeros(0)
+            sym_pol_ruid = np.zeros(0, dtype=np.int32)
+            sym_pol_self_img = np.zeros(0, dtype=bool)
+            tree_pol = None
+    else:
+        sym_pol = np.zeros((0, 3))
+        sym_pol_occ = np.zeros(0)
+        sym_pol_ruid = np.zeros(0, dtype=np.int32)
+        sym_pol_self_img = np.zeros(0, dtype=bool)
+        tree_pol = None
+
+    tree_pts = cKDTree(grid.asu_xyz) if (get_backend() == "python" or ensure_omp_lib() is None) else None
     stol2 = (0.25 / np.maximum(np.asarray(d_hkl, dtype=np.float64), 1e-6) ** 2) if d_hkl is not None else None
     ff_cache = {}
     use_lp = bool(spec.use_lp)
     fams = set(site_families)
 
-    def _hbond_donor_bonus(d_pos, h_pos):
-        """Purely coordinate-based donor-to-solute-acceptor H-bond bonus (excludes self within 2.35 A)."""
+    def _hbond_donor_bonus(d_pos, h_pos, excl_ruid: int = -1):
+        """Occupancy-weighted, coordinate-only donor-to-solute-polar H-bond bonus (zero f_obs access)."""
         if tree_pol is None:
             return 0.0
         nbrs = tree_pol.query_ball_point(d_pos, 3.25)
@@ -515,293 +659,625 @@ def build_chemical_site_basis(
             return 0.0
         bonus = 0.0
         for j in nbrs:
+            if excl_ruid >= 0 and sym_pol_self_img[j] and sym_pol_ruid[j] == excl_ruid:
+                continue
             vec = sym_pol[j] - d_pos
             dist = float(np.linalg.norm(vec))
             if dist < 2.38:
                 continue
             cos_ang = float(np.dot(u_dh, vec / dist))
             if cos_ang > 0.55:
-                bonus += 1.4 * cos_ang * float(expit((3.10 - dist) / 0.18))
+                bonus += float(sym_pol_occ[j]) * 1.4 * cos_ang * float(expit((3.10 - dist) / 0.18))
         return min(bonus, 2.8)
 
-    def _acceptor_clash_penalty(o_pos):
-        """Penalize placing a bare carbonyl O within <2.85 A of surrounding unprotonated carbonyl/anionic oxygens."""
+    def _acceptor_clash_penalty(o_pos, excl_ruid: int = -1):
+        """Penalize placing an unprotonated acceptor O within <2.75 A of surrounding polar atoms."""
         if tree_pol is None:
             return 0.0
         nbrs = tree_pol.query_ball_point(o_pos, 2.75)
         pen = 0.0
         for j in nbrs:
+            if excl_ruid >= 0 and sym_pol_self_img[j] and sym_pol_ruid[j] == excl_ruid:
+                continue
             dist = float(np.linalg.norm(sym_pol[j] - o_pos))
             if 2.10 < dist < 2.75:
-                pen += 0.6 * float(expit((2.65 - dist) / 0.12))
+                pen += float(sym_pol_occ[j]) * 0.6 * float(expit((2.65 - dist) / 0.12))
         return min(pen, 1.8)
 
+    def _ch_polar_clash_penalty(c_pos, h_pos, excl_ruid: int = -1):
+        """Penalize aromatic C-H pointing directly into a close inter-residue polar atom (<3.05 A, MolProbity flip cue)."""
+        if tree_pol is None or h_pos is None:
+            return 0.0
+        nbrs = tree_pol.query_ball_point(c_pos, 3.05)
+        u_ch = _unit_vec(h_pos - c_pos)
+        if u_ch is None:
+            return 0.0
+        pen = 0.0
+        for j in nbrs:
+            if excl_ruid >= 0 and sym_pol_self_img[j] and sym_pol_ruid[j] == excl_ruid:
+                continue
+            vec = sym_pol[j] - c_pos
+            dist = float(np.linalg.norm(vec))
+            if dist < 2.20:
+                continue
+            cos_ang = float(np.dot(u_ch, vec / dist))
+            if cos_ang > 0.65:
+                pen += float(sym_pol_occ[j]) * 0.9 * cos_ang * float(expit((2.92 - dist) / 0.14))
+        return min(pen, 2.0)
+
+    def _has_interres_polar_contact(pt_arr, excl_ruid: int, cutoff: float = 3.55) -> bool:
+        if tree_pol is None:
+            return False
+        for j in tree_pol.query_ball_point(pt_arr, cutoff):
+            if sym_pol_self_img[j] and sym_pol_ruid[j] == excl_ruid:
+                continue
+            if 2.15 <= float(np.linalg.norm(sym_pol[j] - pt_arr)) <= cutoff:
+                return True
+        return False
+
+    # Index per-conformer residue maps: conf_res[m][(ch_id, rseq, ic_id)] = {"resname": rn_raw, "canon": rn_c, "atoms": {an: (pos, el, biso)}}
+    # Also attach any standalone C-terminal amide cap (NHE/NH2/CT2) to the preceding C-terminal residue as NXT/HXT1/HXT2!
+    ordered_res_keys = []
+    seen_rkeys = set()
+    conf_res = [{} for _ in range(M)]
+    for m_i, cf in enumerate(completed_confs):
+        blocks = []
+        cur_k = None
+        cur_rn = None
+        cur_atoms = {}
+        for rec in cf:
+            rseq, rn_raw, an_raw, el_raw, pos_r, biso_r, ch_id, ic_id = _unpack_atom_rec(rec)
+            rn_u = rn_raw.strip().upper()
+            if rn_u in ("HOH", "WAT", "DOD"):
+                continue
+            an_u = an_raw.strip().upper()
+            el_u = "H" if el_raw.strip().upper() == "D" else el_raw.strip().upper()
+            rk = (ch_id, int(rseq), ic_id)
+            if rk != cur_k or an_u in cur_atoms:
+                if cur_k is not None:
+                    blocks.append((cur_k, cur_rn, cur_atoms))
+                cur_k = rk
+                cur_rn = rn_u
+                cur_atoms = {an_u: (np.asarray(pos_r, dtype=np.float64), el_u, float(biso_r))}
+            else:
+                cur_atoms[an_u] = (np.asarray(pos_r, dtype=np.float64), el_u, float(biso_r))
+        if cur_k is not None:
+            blocks.append((cur_k, cur_rn, cur_atoms))
+
+        for b_i, (rk, rn_u, amap_m) in enumerate(blocks):
+            if rn_u in _CTERM_AMIDE_CAPS:
+                if b_i > 0 and blocks[b_i - 1][0][0] == rk[0] and "N" in amap_m:
+                    prev_atoms = blocks[b_i - 1][2]
+                    if "C" in prev_atoms and float(np.linalg.norm(prev_atoms["C"][0] - amap_m["N"][0])) <= 1.72:
+                        prev_atoms["NXT"] = amap_m["N"]
+                        hs_cap = [amap_m[hk] for hk in ("HN1", "HN2", "H1", "H2", "HT1", "HT2") if hk in amap_m]
+                        if len(hs_cap) >= 2:
+                            prev_atoms["HXT1"] = hs_cap[0]
+                            prev_atoms["HXT2"] = hs_cap[1]
+                continue
+            conf_res[m_i][rk] = {
+                "resname": rn_u,
+                "canon": _canon_aa_resname(rn_u),
+                "atoms": amap_m,
+            }
+            if rk not in seen_rkeys:
+                seen_rkeys.add(rk)
+                ordered_res_keys.append(rk)
+
     raw_candidates = []
-    for ch_idx, ch in enumerate(st[0]):
-        ch_id = ch.name.strip() or f"#{ch_idx}"
-        for r in ch:
-            rn = r.name.strip().upper()
-            if rn not in ("ASN", "GLN", "HIS", "HID", "HIE", "HIP", "ASP", "GLU", "SER", "THR", "TYR"):
-                continue
-            # Restrict to single-conformer (blank-altloc) residues so local site deltas apply cleanly across all M
-            has_alt = any((a.altloc != "\0" and a.altloc.strip() != "") and a.occ > 0.0 for a in r)
-            if has_alt:
-                continue
-            amap = {}
-            for a in r:
-                if a.occ > 0.0:
-                    amap[a.name.strip().upper()] = (
-                        np.array([a.pos.x, a.pos.y, a.pos.z], dtype=np.float64),
-                        a.element.name.strip().upper(),
-                        float(a.b_iso),
-                        float(a.occ),
-                    )
-            ic_id = r.seqid.icode.strip() if r.seqid.icode != "\0" else ""
-            res_tag = f"{ch_id}:{rn}{r.seqid.num}{ic_id}"
-            comp_h = comp_h_by_res.get((ch_id, int(r.seqid.num), ic_id, rn), {})
+    for rk in ordered_res_keys:
+        if not all(rk in conf_res[m_i] for m_i in range(M)):
+            continue
+        ch_id, seq_num, ic_id = rk
+        rn_raw = conf_res[0][rk]["resname"]
+        rn = conf_res[0][rk]["canon"]
+        res_tag = f"{ch_id}:{rn_raw}{seq_num}{ic_id}"
+        ruid = _get_ruid(ch_id, seq_num, ic_id)
+        exp_h_set = explicit_h_by_res.get(rk, set())
 
-            # 1. ASN / GLN 180-deg amide flip
-            if rn in ("ASN", "GLN") and "asn_gln" in fams:
-                c_nm, o_nm, n_nm, cb_nm, h1_nm, h2_nm = (
-                    ("CG", "OD1", "ND2", "CB", "HD21", "HD22") if rn == "ASN"
-                    else ("CD", "OE1", "NE2", "CG", "HE21", "HE22")
-                )
-                if not all(k in amap for k in (c_nm, o_nm, n_nm, cb_nm)):
-                    continue
-                p_c, _, _, _ = amap[c_nm]
-                p_o, _, b_o, occ_o = amap[o_nm]
-                p_n, _, b_n, occ_n = amap[n_nm]
-                b_h = 1.2 * b_n
-                occ_m = 0.5 * (occ_o + occ_n)
+        # 1. ASN / GLN 180-deg amide flip (single- and multi-altloc)
+        if rn in ("ASN", "GLN") and "asn_gln" in fams:
+            c_nm, o_nm, n_nm, cb_nm, h1_nm, h2_nm = (
+                ("CG", "OD1", "ND2", "CB", "HD21", "HD22") if rn == "ASN"
+                else ("CD", "OE1", "NE2", "CG", "HE21", "HE22")
+            )
+            if all(all(k in conf_res[m_i][rk]["atoms"] for k in (c_nm, o_nm, n_nm, cb_nm)) for m_i in range(M)):
+                per_m_locs, per_m_fcs = [], []
+                z_acc = np.zeros(2, dtype=np.float64)
+                valid_ag = True
+                has_amide_h_pdb = (h1_nm in exp_h_set and h2_nm in exp_h_set)
+                for m_i in range(M):
+                    am = conf_res[m_i][rk]["atoms"]
+                    wm = float(mw[m_i])
+                    p_c = am[c_nm][0]
+                    p_o, _, b_o = am[o_nm]
+                    p_n, _, b_n = am[n_nm]
+                    b_h = 1.2 * b_n
+                    hs_0 = [am[h1_nm][0], am[h2_nm][0]] if (h1_nm in am and h2_nm in am) else _amide_nh2_protons(p_n, p_c, p_o)
+                    hs_1 = _amide_nh2_protons(p_o, p_c, p_n)
+                    if len(hs_0) < 2 or len(hs_1) < 2:
+                        valid_ag = False
+                        break
+                    loc_0 = [(p_o, 0), (p_n, 3), (hs_0[0], 4), (hs_0[1], 4)]
+                    loc_1 = [(p_n, 0), (p_o, 3), (hs_1[0], 4), (hs_1[1], 4)]
+                    if use_lp:
+                        loc_0.extend(_sp2_oxygen_lps(p_o, p_c, p_n, am[cb_nm][0], 10))
+                        loc_1.extend(_sp2_oxygen_lps(p_n, p_c, p_o, am[cb_nm][0], 10))
+                    fc_0 = [(p_o, "O", b_o, wm), (p_n, "N", b_n, wm)]
+                    fc_1 = [(p_n, "O", b_n, wm), (p_o, "N", b_o, wm)]
+                    if has_amide_h_pdb:
+                        fc_0.extend([(hs_0[0], "H", b_h, wm), (hs_0[1], "H", b_h, wm)])
+                        fc_1.extend([(hs_1[0], "H", 1.2 * b_o, wm), (hs_1[1], "H", 1.2 * b_o, wm)])
+                    hb0 = _hbond_donor_bonus(p_n, hs_0[0], ruid) + _hbond_donor_bonus(p_n, hs_0[1], ruid) - _acceptor_clash_penalty(p_o, ruid)
+                    hb1 = _hbond_donor_bonus(p_o, hs_1[0], ruid) + _hbond_donor_bonus(p_o, hs_1[1], ruid) - _acceptor_clash_penalty(p_n, ruid)
+                    z_acc += wm * np.array([0.45 + hb0, hb1], dtype=np.float64)
+                    per_m_locs.append([loc_0, loc_1])
+                    per_m_fcs.append([fc_0, fc_1])
+                if valid_ag:
+                    raw_candidates.append((
+                        10, res_tag, "asn_gln", ("as_built", "flip_180"), z_acc, per_m_locs, per_m_fcs,
+                        {"chain": ch_id, "seqnum": seq_num, "icode": ic_id, "resname": rn_raw,
+                         "c_name": c_nm, "o_name": o_nm, "n_name": n_nm, "h_names": (h1_nm, h2_nm)},
+                    ))
 
-                has_amide_h = (h1_nm in amap and h2_nm in amap)
-                if has_amide_h:
-                    hs_0 = [amap[h1_nm][0], amap[h2_nm][0]]
-                elif h1_nm in comp_h and h2_nm in comp_h:
-                    hs_0 = [comp_h[h1_nm], comp_h[h2_nm]]
-                else:
-                    hs_0 = _amide_nh2_protons(p_n, p_c, p_o)
-                hs_1 = _amide_nh2_protons(p_o, p_c, p_n)
-                if len(hs_0) < 2 or len(hs_1) < 2:
-                    continue
-
-                loc_0 = [(p_o, 0), (p_n, 3), (hs_0[0], 4), (hs_0[1], 4)]
-                loc_1 = [(p_n, 0), (p_o, 3), (hs_1[0], 4), (hs_1[1], 4)]
-                if use_lp:
-                    loc_0.extend(_sp2_oxygen_lps(p_o, p_c, p_n, amap[cb_nm][0], 10))
-                    loc_1.extend(_sp2_oxygen_lps(p_n, p_c, p_o, amap[cb_nm][0], 10))
-
-                # Match target.f_calc: include riding H in Delta F_calc iff the input PDB carries explicit amide H!
-                fc_0 = [(p_o, "O", b_o, occ_o), (p_n, "N", b_n, occ_n)]
-                fc_1 = [(p_n, "O", b_n, occ_o), (p_o, "N", b_o, occ_n)]
-                if has_amide_h:
-                    fc_0.extend([(hs_0[0], "H", b_h, occ_m), (hs_0[1], "H", b_h, occ_m)])
-                    fc_1.extend([(hs_1[0], "H", b_h, occ_m), (hs_1[1], "H", b_h, occ_m)])
-                hb0 = _hbond_donor_bonus(p_n, hs_0[0]) + _hbond_donor_bonus(p_n, hs_0[1]) - _acceptor_clash_penalty(p_o)
-                hb1 = _hbond_donor_bonus(p_o, hs_1[0]) + _hbond_donor_bonus(p_o, hs_1[1]) - _acceptor_clash_penalty(p_n)
-                z_prior = np.array([0.45 + hb0, hb1], dtype=np.float64)
-                raw_candidates.append((
-                    10, res_tag, "asn_gln", ("as_built", "flip_180"), z_prior,
-                    [loc_0, loc_1], [fc_0, fc_1],
-                    {"chain": ch_id, "seqnum": r.seqid.num, "icode": ic_id, "resname": rn,
-                     "o_name": o_nm, "n_name": n_nm, "h_names": (h1_nm, h2_nm), "hs_flip": hs_1},
-                ))
-
-            # 2. HIS tautomer & protonation (HID / HIE / HIP+)
-            elif rn in ("HIS", "HID", "HIE", "HIP") and "his" in fams:
-                if not all(k in amap for k in ("CG", "ND1", "CE1", "NE2", "CD2")):
-                    continue
-                p_cg = amap["CG"][0]
-                p_nd1, _, b_nd1, occ_nd1 = amap["ND1"]
-                p_ce1 = amap["CE1"][0]
-                p_ne2, _, b_ne2, occ_ne2 = amap["NE2"]
-                p_cd2 = amap["CD2"][0]
-
-                u_d1 = _unit_vec(_unit_vec(p_nd1 - p_cg) + _unit_vec(p_nd1 - p_ce1))
-                u_e2 = _unit_vec(_unit_vec(p_ne2 - p_ce1) + _unit_vec(p_ne2 - p_cd2))
-                if u_d1 is None or u_e2 is None:
-                    continue
-                hd1_bis = _sp2_bisector(p_nd1, p_cg, p_ce1, D_NH_SP2)
-                he2_bis = _sp2_bisector(p_ne2, p_ce1, p_cd2, D_NH_SP2)
-                hd1_pos = amap["HD1"][0] if "HD1" in amap else comp_h.get("HD1", hd1_bis if hd1_bis is not None else p_nd1 + D_NH_SP2 * u_d1)
-                he2_pos = amap["HE2"][0] if "HE2" in amap else comp_h.get("HE2", he2_bis if he2_bis is not None else p_ne2 + D_NH_SP2 * u_e2)
-                lp_d1 = p_nd1 + D_LP * u_d1
-                lp_e2 = p_ne2 + D_LP * u_e2
-
-                has_hd1 = ("HD1" in amap) or ("HD1" in comp_h) or (rn == "HID")
-                has_he2 = ("HE2" in amap) or ("HE2" in comp_h) or (rn == "HIE")
-                if rn == "HIP" or (("HD1" in amap or "HD1" in comp_h) and ("HE2" in amap or "HE2" in comp_h)):
-                    init_state = "HIP"
-                elif has_hd1 and not has_he2:
-                    init_state = "HID"
-                else:
-                    init_state = "HIE"
-
-                def _his_state(tag):
-                    if tag == "HID":
-                        la = [(p_nd1, 3), (hd1_pos, 4), (p_ne2, 2)] + ([(lp_e2, 10)] if use_lp else [])
-                        fc = [(hd1_pos, "H", 1.2 * b_nd1, occ_nd1)] if pdb_has_explicit_h else []
-                        zp = -0.25 + _hbond_donor_bonus(p_nd1, hd1_pos)
-                    elif tag == "HIE":
-                        la = [(p_nd1, 2), (p_ne2, 3), (he2_pos, 4)] + ([(lp_d1, 10)] if use_lp else [])
-                        fc = [(he2_pos, "H", 1.2 * b_ne2, occ_ne2)] if pdb_has_explicit_h else []
-                        zp = 0.00 + _hbond_donor_bonus(p_ne2, he2_pos)
+        # 2. HIS tautomer (HID / HIE / HIP+) AND 180-deg ring orientation (M <-> P / flip)
+        elif rn in ("HIS", "HID", "HIE", "HIP") and "his" in fams:
+            req_his = ("CA", "CB", "CG", "ND1", "CE1", "NE2", "CD2")
+            if all(all(k in conf_res[m_i][rk]["atoms"] for k in req_his) for m_i in range(M)):
+                orients = []
+                init_tauts = []
+                for m_i in range(M):
+                    am = conf_res[m_i][rk]["atoms"]
+                    c2 = _dihedral_deg_np(am["CA"][0], am["CB"][0], am["CG"][0], am["ND1"][0])
+                    orients.append("P" if c2 > 0.0 else "M")
+                    hd1_in = ("HD1" in am) or (rn in ("HID", "HIP") and "HE2" not in am)
+                    he2_in = ("HE2" in am) or (rn in ("HIE", "HIP") and "HD1" not in am)
+                    if rn == "HIP" or ("HD1" in am and "HE2" in am):
+                        init_tauts.append("HIP")
+                    elif hd1_in and not he2_in:
+                        init_tauts.append("HID")
                     else:
-                        la = [(p_nd1, 3), (hd1_pos, 5), (p_ne2, 3), (he2_pos, 5)]
-                        fc = (
-                            [(hd1_pos, "H", 1.2 * b_nd1, occ_nd1), (he2_pos, "H", 1.2 * b_ne2, occ_ne2)]
-                            if pdb_has_explicit_h else []
-                        )
-                        zp = -0.85 + 0.8 * (_hbond_donor_bonus(p_nd1, hd1_pos) + _hbond_donor_bonus(p_ne2, he2_pos))
-                    return la, fc, zp
+                        init_tauts.append("HIE")
 
-                order = [init_state] + [s for s in ("HIE", "HID", "HIP") if s != init_state]
-                locs, fcs, zps = zip(*[_his_state(s) for s in order])
-                z_prior = np.array(zps, dtype=np.float64)
-                z_prior[0] += 0.40
-                raw_candidates.append((
-                    9, res_tag, "his", tuple(order), z_prior, list(locs), list(fcs),
-                    {"chain": ch_id, "seqnum": r.seqid.num, "icode": ic_id, "resname": rn,
-                     "hd1_pos": hd1_pos, "he2_pos": he2_pos},
-                ))
-
-            # 3. ASP / GLU carboxylate vs neutral COOH
-            elif rn in ("ASP", "GLU") and "asp_glu" in fams:
-                c_nm, o1_nm, o2_nm, cb_nm = (
-                    ("CG", "OD1", "OD2", "CB") if rn == "ASP" else ("CD", "OE1", "OE2", "CG")
-                )
-                if not all(k in amap for k in (c_nm, o1_nm, o2_nm, cb_nm)):
-                    continue
-                p_c = amap[c_nm][0]
-                p_cb = amap[cb_nm][0]
-                p_o1, _, b_o1, occ_o1 = amap[o1_nm]
-                p_o2, _, b_o2, occ_o2 = amap[o2_nm]
-
-                # Syn-planar carboxyl H positions (O-H = D_OH = 0.84 A, C-O-H = 112 deg toward the other O)
-                def _cooh_h(p_oh, p_other):
-                    u_oc = _unit_vec(p_c - p_oh)
-                    u_oo = _unit_vec(p_other - p_oh)
-                    if u_oc is None or u_oo is None:
-                        return None
-                    v_p = _unit_vec(u_oo - float(np.dot(u_oo, u_oc)) * u_oc)
-                    if v_p is None:
-                        return None
-                    ang = math.radians(112.0)
-                    return p_oh + D_OH * (math.cos(ang) * u_oc + math.sin(ang) * v_p)
-
-                h_o1 = _cooh_h(p_o1, p_o2)
-                h_o2 = _cooh_h(p_o2, p_o1)
-                if h_o1 is None or h_o2 is None:
-                    continue
-
-                loc_0 = [(p_o1, 1), (p_o2, 1)]
-                loc_1 = [(p_o1, 2), (h_o1, 4), (p_o2, 0)]
-                loc_2 = [(p_o1, 0), (p_o2, 2), (h_o2, 4)]
-                if use_lp:
-                    loc_0.extend(_sp2_oxygen_lps(p_o1, p_c, p_o2, p_cb, 11))
-                    loc_0.extend(_sp2_oxygen_lps(p_o2, p_c, p_o1, p_cb, 11))
-                    loc_1.extend(_sp3_hydroxyl_lps(p_o1, p_c, h_o1))
-                    loc_1.extend(_sp2_oxygen_lps(p_o2, p_c, p_o1, p_cb, 10))
-                    loc_2.extend(_sp2_oxygen_lps(p_o1, p_c, p_o2, p_cb, 10))
-                    loc_2.extend(_sp3_hydroxyl_lps(p_o2, p_c, h_o2))
-
-                fc_0 = []
-                fc_1 = [(h_o1, "H", 1.2 * b_o1, occ_o1)] if pdb_has_explicit_h else []
-                fc_2 = [(h_o2, "H", 1.2 * b_o2, occ_o2)] if pdb_has_explicit_h else []
-                z_prior = np.array([
-                    2.60,
-                    _hbond_donor_bonus(p_o1, h_o1),
-                    _hbond_donor_bonus(p_o2, h_o2),
-                ], dtype=np.float64)
-                raw_candidates.append((
-                    6, res_tag, "asp_glu", ("COO-", f"{o1_nm}_H", f"{o2_nm}_H"), z_prior,
-                    [loc_0, loc_1, loc_2], [fc_0, fc_1, fc_2],
-                    {"chain": ch_id, "seqnum": r.seqid.num, "icode": ic_id, "resname": rn},
-                ))
-
-            # 4. SER / THR / TYR rotatable -OH + LP_sp3
-            elif rn in ("SER", "THR", "TYR") and "hydroxyl" in fams:
-                c_nm, o_nm, ref_nm, h_nm = (
-                    ("CB", "OG", "CA", "HG") if rn == "SER"
-                    else (("CB", "OG1", "CA", "HG1") if rn == "THR" else ("CZ", "OH", "CE1", "HH"))
-                )
-                if not all(k in amap for k in (c_nm, o_nm, ref_nm)):
-                    continue
-                p_c = amap[c_nm][0]
-                p_o, _, b_o, occ_o = amap[o_nm]
-                p_ref = amap[ref_nm][0]
-                axis_co = _unit_vec(p_o - p_c)
-                if axis_co is None:
-                    continue
-
-                if h_nm in amap:
-                    h0 = amap[h_nm][0]
-                elif h_nm in comp_h:
-                    h0 = comp_h[h_nm]
+                has_mixed_orient = (len(set(orients)) > 1)
+                uniform_taut = (len(set(init_tauts)) == 1)
+                if has_mixed_orient:
+                    state_labels = ("as_built", "M_HID", "M_HIE", "M_HIP", "P_HID", "P_HIE", "P_HIP")
+                elif uniform_taut:
+                    t0 = init_tauts[0]
+                    unflipped_rest = tuple(s for s in ("HIE", "HID", "HIP") if s != t0)
+                    state_labels = (t0,) + unflipped_rest + ("flip_HID", "flip_HIE", "flip_HIP")
                 else:
-                    u_oc = -axis_co
-                    v_cr = p_ref - p_c
-                    p_perp = _unit_vec(v_cr - float(np.dot(v_cr, u_oc)) * u_oc)
-                    if p_perp is None:
-                        continue
-                    ang = math.radians(109.5)
-                    h0 = p_o + D_OH * (math.cos(ang) * u_oc - math.sin(ang) * p_perp)
+                    state_labels = ("as_built", "HID", "HIE", "HIP", "flip_HID", "flip_HIE", "flip_HIP")
 
+                per_m_locs, per_m_fcs = [], []
+                z_acc = np.zeros(len(state_labels), dtype=np.float64)
+                valid_his = True
+                for m_i in range(M):
+                    am = conf_res[m_i][rk]["atoms"]
+                    wm = float(mw[m_i])
+                    p_cg = am["CG"][0]
+                    p_nd1_0, _, b_nd1_0 = am["ND1"]
+                    p_cd2_0, _, b_cd2_0 = am["CD2"]
+                    p_ce1_0, _, b_ce1_0 = am["CE1"]
+                    p_ne2_0, _, b_ne2_0 = am["NE2"]
+                    ori_0 = orients[m_i]
+                    taut_0 = init_tauts[m_i]
+
+                    def _build_his_geom(do_swap: bool, taut: str, is_exact_state0: bool):
+                        if not do_swap:
+                            p_nd1, b_nd1 = p_nd1_0, b_nd1_0
+                            p_cd2, b_cd2 = p_cd2_0, b_cd2_0
+                            p_ce1, b_ce1 = p_ce1_0, b_ce1_0
+                            p_ne2, b_ne2 = p_ne2_0, b_ne2_0
+                        else:
+                            p_nd1, b_nd1 = p_cd2_0, b_cd2_0
+                            p_cd2, b_cd2 = p_nd1_0, b_nd1_0
+                            p_ne2, b_ne2 = p_ce1_0, b_ce1_0
+                            p_ce1, b_ce1 = p_ne2_0, b_ne2_0
+
+                        u_d1 = _unit_vec(_unit_vec(p_nd1 - p_cg) + _unit_vec(p_nd1 - p_ce1))
+                        u_e2 = _unit_vec(_unit_vec(p_ne2 - p_ce1) + _unit_vec(p_ne2 - p_cd2))
+                        if u_d1 is None or u_e2 is None:
+                            return None
+                        hd2_bis = _sp2_bisector(p_cd2, p_cg, p_ne2, D_CH_AR)
+                        he1_bis = _sp2_bisector(p_ce1, p_nd1, p_ne2, D_CH_AR)
+                        hd1_bis = _sp2_bisector(p_nd1, p_cg, p_ce1, D_NH_SP2)
+                        he2_bis = _sp2_bisector(p_ne2, p_ce1, p_cd2, D_NH_SP2)
+                        hd2_p = am["HD2"][0] if (not do_swap and "HD2" in am) else hd2_bis
+                        he1_p = am["HE1"][0] if (not do_swap and "HE1" in am) else he1_bis
+                        hd1_p = am["HD1"][0] if (not do_swap and "HD1" in am) else (hd1_bis if hd1_bis is not None else p_nd1 + D_NH_SP2 * u_d1)
+                        he2_p = am["HE2"][0] if (not do_swap and "HE2" in am) else (he2_bis if he2_bis is not None else p_ne2 + D_NH_SP2 * u_e2)
+                        if hd2_p is None or he1_p is None:
+                            return None
+                        lp_d1 = p_nd1 + D_LP * u_d1
+                        lp_e2 = p_ne2 + D_LP * u_e2
+
+                        la = [(p_cd2, 6), (p_ce1, 6), (hd2_p, 8), (he1_p, 8)]
+                        if taut == "HID":
+                            la.extend([(p_nd1, 3), (hd1_p, 4), (p_ne2, 2)] + ([(lp_e2, 10)] if use_lp else []))
+                        elif taut == "HIE":
+                            la.extend([(p_nd1, 2), (p_ne2, 3), (he2_p, 4)] + ([(lp_d1, 10)] if use_lp else []))
+                        else:
+                            la.extend([(p_nd1, 3), (hd1_p, 5), (p_ne2, 3), (he2_p, 5)])
+
+                        fc = [
+                            (p_nd1, "N", b_nd1, wm), (p_cd2, "C", b_cd2, wm),
+                            (p_ce1, "C", b_ce1, wm), (p_ne2, "N", b_ne2, wm),
+                        ]
+                        if pdb_has_explicit_h:
+                            if not is_exact_state0 or "HD2" in exp_h_set:
+                                fc.append((hd2_p, "H", 1.2 * b_cd2, wm))
+                            if not is_exact_state0 or "HE1" in exp_h_set:
+                                fc.append((he1_p, "H", 1.2 * b_ce1, wm))
+                            if is_exact_state0:
+                                if "HD1" in exp_h_set:
+                                    fc.append((hd1_p, "H", 1.2 * b_nd1, wm))
+                                if "HE2" in exp_h_set:
+                                    fc.append((he2_p, "H", 1.2 * b_ne2, wm))
+                            else:
+                                if taut in ("HID", "HIP"):
+                                    fc.append((hd1_p, "H", 1.2 * b_nd1, wm))
+                                if taut in ("HIE", "HIP"):
+                                    fc.append((he2_p, "H", 1.2 * b_ne2, wm))
+
+                        ch_pen = _ch_polar_clash_penalty(p_cd2, hd2_p, ruid) + _ch_polar_clash_penalty(p_ce1, he1_p, ruid)
+                        if taut == "HID":
+                            zp = -0.20 + _hbond_donor_bonus(p_nd1, hd1_p, ruid) - _acceptor_clash_penalty(p_ne2, ruid) - ch_pen
+                        elif taut == "HIE":
+                            zp = 0.00 + _hbond_donor_bonus(p_ne2, he2_p, ruid) - _acceptor_clash_penalty(p_nd1, ruid) - ch_pen
+                        else:
+                            zp = -0.85 + 0.8 * (_hbond_donor_bonus(p_nd1, hd1_p, ruid) + _hbond_donor_bonus(p_ne2, he2_p, ruid)) - ch_pen
+                        if do_swap and not has_mixed_orient:
+                            zp -= 0.55
+                        return la, fc, zp
+
+                    m_locs, m_fcs, m_zps = [], [], []
+                    for idx_s, lbl in enumerate(state_labels):
+                        if idx_s == 0:
+                            res_g = _build_his_geom(False, taut_0, True)
+                        elif lbl.startswith("M_"):
+                            res_g = _build_his_geom(ori_0 == "P", lbl[2:], False)
+                        elif lbl.startswith("P_"):
+                            res_g = _build_his_geom(ori_0 == "M", lbl[2:], False)
+                        elif lbl.startswith("flip_"):
+                            res_g = _build_his_geom(True, lbl[5:], False)
+                        else:
+                            res_g = _build_his_geom(False, lbl, False)
+                        if res_g is None:
+                            valid_his = False
+                            break
+                        m_locs.append(res_g[0])
+                        m_fcs.append(res_g[1])
+                        m_zps.append(res_g[2] + (0.35 if idx_s == 0 and not has_mixed_orient else (0.15 if idx_s == 0 else 0.0)))
+                    if not valid_his:
+                        break
+                    per_m_locs.append(m_locs)
+                    per_m_fcs.append(m_fcs)
+                    z_acc += wm * np.asarray(m_zps, dtype=np.float64)
+
+                if valid_his:
+                    raw_candidates.append((
+                        9, res_tag, "his", state_labels, z_acc, per_m_locs, per_m_fcs,
+                        {"chain": ch_id, "seqnum": seq_num, "icode": ic_id, "resname": rn_raw,
+                         "has_mixed_orient": has_mixed_orient},
+                    ))
+
+        # 3. ASP / GLU carboxylate vs neutral COOH (single- and multi-altloc)
+        elif rn in ("ASP", "GLU") and "asp_glu" in fams:
+            c_nm, o1_nm, o2_nm, cb_nm = (
+                ("CG", "OD1", "OD2", "CB") if rn == "ASP" else ("CD", "OE1", "OE2", "CG")
+            )
+            if all(all(k in conf_res[m_i][rk]["atoms"] for k in (c_nm, o1_nm, o2_nm, cb_nm)) for m_i in range(M)):
+                per_m_locs, per_m_fcs = [], []
+                z_acc = np.zeros(3, dtype=np.float64)
+                valid_de = True
+                for m_i in range(M):
+                    am = conf_res[m_i][rk]["atoms"]
+                    wm = float(mw[m_i])
+                    p_c = am[c_nm][0]
+                    p_cb = am[cb_nm][0]
+                    p_o1, _, b_o1 = am[o1_nm]
+                    p_o2, _, b_o2 = am[o2_nm]
+
+                    def _cooh_h(p_oh, p_other):
+                        u_oc = _unit_vec(p_c - p_oh)
+                        u_oo = _unit_vec(p_other - p_oh)
+                        if u_oc is None or u_oo is None:
+                            return None
+                        v_p = _unit_vec(u_oo - float(np.dot(u_oo, u_oc)) * u_oc)
+                        if v_p is None:
+                            return None
+                        ang = math.radians(112.0)
+                        return p_oh + D_OH * (math.cos(ang) * u_oc + math.sin(ang) * v_p)
+
+                    h_o1 = _cooh_h(p_o1, p_o2)
+                    h_o2 = _cooh_h(p_o2, p_o1)
+                    if h_o1 is None or h_o2 is None:
+                        valid_de = False
+                        break
+                    loc_0 = [(p_o1, 1), (p_o2, 1)]
+                    loc_1 = [(p_o1, 2), (h_o1, 4), (p_o2, 0)]
+                    loc_2 = [(p_o1, 0), (p_o2, 2), (h_o2, 4)]
+                    if use_lp:
+                        loc_0.extend(_sp2_oxygen_lps(p_o1, p_c, p_o2, p_cb, 11))
+                        loc_0.extend(_sp2_oxygen_lps(p_o2, p_c, p_o1, p_cb, 11))
+                        loc_1.extend(_sp3_hydroxyl_lps(p_o1, p_c, h_o1))
+                        loc_1.extend(_sp2_oxygen_lps(p_o2, p_c, p_o1, p_cb, 10))
+                        loc_2.extend(_sp2_oxygen_lps(p_o1, p_c, p_o2, p_cb, 10))
+                        loc_2.extend(_sp3_hydroxyl_lps(p_o2, p_c, h_o2))
+                    fc_0 = []
+                    fc_1 = [(h_o1, "H", 1.2 * b_o1, wm)] if pdb_has_explicit_h else []
+                    fc_2 = [(h_o2, "H", 1.2 * b_o2, wm)] if pdb_has_explicit_h else []
+                    z_acc += wm * np.array([
+                        2.60,
+                        _hbond_donor_bonus(p_o1, h_o1, ruid),
+                        _hbond_donor_bonus(p_o2, h_o2, ruid),
+                    ], dtype=np.float64)
+                    per_m_locs.append([loc_0, loc_1, loc_2])
+                    per_m_fcs.append([fc_0, fc_1, fc_2])
+                if valid_de:
+                    raw_candidates.append((
+                        6, res_tag, "asp_glu", ("COO-", f"{o1_nm}_H", f"{o2_nm}_H"), z_acc,
+                        per_m_locs, per_m_fcs,
+                        {"chain": ch_id, "seqnum": seq_num, "icode": ic_id, "resname": rn_raw},
+                    ))
+
+        # 4. SER / THR / TYR rotatable -OH + LP_sp3 (single- and multi-altloc)
+        elif rn in ("SER", "THR", "TYR") and "hydroxyl" in fams:
+            c_nm, o_nm, ref_nm, h_nm = (
+                ("CB", "OG", "CA", "HG") if rn == "SER"
+                else (("CB", "OG1", "CA", "HG1") if rn == "THR" else ("CZ", "OH", "CE1", "HH"))
+            )
+            if all(all(k in conf_res[m_i][rk]["atoms"] for k in (c_nm, o_nm, ref_nm)) for m_i in range(M)):
                 angles = (0.0, math.radians(120.0), math.radians(-120.0)) if rn != "TYR" else (0.0, math.pi)
                 labels = ("rot_0", "rot_+120", "rot_-120") if rn != "TYR" else ("rot_0", "rot_180")
-                locs, fcs, zps = [], [], []
-                for idx_a, ang in enumerate(angles):
-                    h_s = h0 if idx_a == 0 else _rotate_around_axis(h0, p_o, axis_co, ang)
-                    la = [(h_s, 4)] + (_sp3_hydroxyl_lps(p_o, p_c, h_s) if use_lp else [])
-                    locs.append(la)
-                    fcs.append([(h_s, "H", 1.2 * b_o, occ_o)] if (h_nm in amap) else [])
-                    zps.append((0.35 if idx_a == 0 else 0.0) + _hbond_donor_bonus(p_o, h_s))
-                raw_candidates.append((
-                    4, res_tag, "hydroxyl", labels, np.asarray(zps, dtype=np.float64),
-                    locs, fcs,
-                    {"chain": ch_id, "seqnum": r.seqid.num, "icode": ic_id, "resname": rn, "h_name": h_nm},
-                ))
+                per_m_locs, per_m_fcs = [], []
+                z_acc = np.zeros(len(angles), dtype=np.float64)
+                valid_oh = True
+                has_explicit_oh = (h_nm in exp_h_set)
+                for m_i in range(M):
+                    am = conf_res[m_i][rk]["atoms"]
+                    wm = float(mw[m_i])
+                    p_c = am[c_nm][0]
+                    p_o, _, b_o = am[o_nm]
+                    p_ref = am[ref_nm][0]
+                    axis_co = _unit_vec(p_o - p_c)
+                    if axis_co is None:
+                        valid_oh = False
+                        break
+                    if h_nm in am:
+                        h0 = am[h_nm][0]
+                    else:
+                        u_oc = -axis_co
+                        v_cr = p_ref - p_c
+                        p_perp = _unit_vec(v_cr - float(np.dot(v_cr, u_oc)) * u_oc)
+                        if p_perp is None:
+                            valid_oh = False
+                            break
+                        ang_tet = math.radians(109.5)
+                        h0 = p_o + D_OH * (math.cos(ang_tet) * u_oc - math.sin(ang_tet) * p_perp)
+                    m_locs, m_fcs, m_zps = [], [], []
+                    for idx_a, ang in enumerate(angles):
+                        h_s = h0 if idx_a == 0 else _rotate_around_axis(h0, p_o, axis_co, ang)
+                        la = [(h_s, 4)] + (_sp3_hydroxyl_lps(p_o, p_c, h_s) if use_lp else [])
+                        m_locs.append(la)
+                        m_fcs.append([(h_s, "H", 1.2 * b_o, wm)] if has_explicit_oh else [])
+                        m_zps.append((0.35 if idx_a == 0 else 0.0) + _hbond_donor_bonus(p_o, h_s, ruid))
+                    per_m_locs.append(m_locs)
+                    per_m_fcs.append(m_fcs)
+                    z_acc += wm * np.asarray(m_zps, dtype=np.float64)
+                if valid_oh:
+                    raw_candidates.append((
+                        4, res_tag, "hydroxyl", labels, z_acc, per_m_locs, per_m_fcs,
+                        {"chain": ch_id, "seqnum": seq_num, "icode": ic_id, "resname": rn_raw, "h_name": h_nm},
+                    ))
 
-    # Prioritize highest-leverage chemical sites (ASN/GLN flips & HIS tautomers first) if capping at max_sites
+        # 5. C-terminal carboxylate (COO-) <-> primary amide (-CONH2, 0 deg & 180 deg) on any residue with OXT or NXT
+        if ("cterm" in fams or "cterm_all" in fams) and rn in ("ALA", "ARG", "ASN", "ASP", "CYS", "CYX", "GLN", "GLU",
+                                                               "GLY", "HIS", "HID", "HIE", "HIP", "ILE", "LEU", "LYS",
+                                                               "MET", "MSE", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"):
+            has_cooh_ct = all(all(k in conf_res[m_i][rk]["atoms"] for k in ("CA", "C", "O", "OXT")) and "NXT" not in conf_res[m_i][rk]["atoms"] for m_i in range(M))
+            has_amide_ct = all(all(k in conf_res[m_i][rk]["atoms"] for k in ("CA", "C", "NXT")) and ("O" in conf_res[m_i][rk]["atoms"] or "OXT" in conf_res[m_i][rk]["atoms"]) for m_i in range(M))
+            if has_cooh_ct:
+                # Gate COO- -> CONH2 candidate enumeration on having at least one inter-residue polar crystal contact
+                # within 3.55 A (unless 'cterm_all' requested), avoiding false amidation of bulk-dangling termini
+                contact_ok = ("cterm_all" in fams) or any(
+                    _has_interres_polar_contact(conf_res[m_i][rk]["atoms"]["O"][0], ruid, 3.55)
+                    or _has_interres_polar_contact(conf_res[m_i][rk]["atoms"]["OXT"][0], ruid, 3.55)
+                    for m_i in range(M)
+                )
+                if contact_ok:
+                    ct_labels = ("COO-", "CONH2_O_is_N", "CONH2_OXT_is_N")
+                    per_m_locs, per_m_fcs = [], []
+                    z_acc = np.zeros(3, dtype=np.float64)
+                    valid_ct = True
+                    for m_i in range(M):
+                        am = conf_res[m_i][rk]["atoms"]
+                        wm = float(mw[m_i])
+                        p_ca = am["CA"][0]
+                        p_c = am["C"][0]
+                        p_o, _, b_o = am["O"]
+                        p_oxt, _, b_oxt = am["OXT"]
+                        hs_o = _amide_nh2_protons(p_o, p_c, p_oxt, r_nh=D_NH_SP2)
+                        hs_oxt = _amide_nh2_protons(p_oxt, p_c, p_o, r_nh=D_NH_SP2)
+                        if len(hs_o) < 2 or len(hs_oxt) < 2:
+                            valid_ct = False
+                            break
+                        # State 0: as-built COO- (matching field.py: O -> 0 + LP_sp2, OXT -> 1 + LP_neg)
+                        loc_0 = [(p_o, 0), (p_oxt, 1)]
+                        loc_1 = [(p_oxt, 0), (p_o, 3), (hs_o[0], 4), (hs_o[1], 4)]
+                        loc_2 = [(p_o, 0), (p_oxt, 3), (hs_oxt[0], 4), (hs_oxt[1], 4)]
+                        if use_lp:
+                            loc_0.extend(_sp2_oxygen_lps(p_o, p_c, p_oxt, p_ca, 10))
+                            loc_0.extend(_sp2_oxygen_lps(p_oxt, p_c, p_o, p_ca, 11))
+                            loc_1.extend(_sp2_oxygen_lps(p_oxt, p_c, p_o, p_ca, 10))
+                            loc_2.extend(_sp2_oxygen_lps(p_o, p_c, p_oxt, p_ca, 10))
+                        fc_0 = [(p_o, "O", b_o, wm), (p_oxt, "O", b_oxt, wm)]
+                        fc_1 = [(p_oxt, "O", b_oxt, wm), (p_o, "N", b_o, wm)]
+                        fc_2 = [(p_o, "O", b_o, wm), (p_oxt, "N", b_oxt, wm)]
+                        if pdb_has_explicit_h:
+                            fc_1.extend([(hs_o[0], "H", 1.2 * b_o, wm), (hs_o[1], "H", 1.2 * b_o, wm)])
+                            fc_2.extend([(hs_oxt[0], "H", 1.2 * b_oxt, wm), (hs_oxt[1], "H", 1.2 * b_oxt, wm)])
+                        zp0 = 0.85 - _acceptor_clash_penalty(p_o, ruid) - _acceptor_clash_penalty(p_oxt, ruid)
+                        zp1 = _hbond_donor_bonus(p_o, hs_o[0], ruid) + _hbond_donor_bonus(p_o, hs_o[1], ruid) - _acceptor_clash_penalty(p_oxt, ruid)
+                        zp2 = _hbond_donor_bonus(p_oxt, hs_oxt[0], ruid) + _hbond_donor_bonus(p_oxt, hs_oxt[1], ruid) - _acceptor_clash_penalty(p_o, ruid)
+                        z_acc += wm * np.array([zp0, zp1, zp2], dtype=np.float64)
+                        per_m_locs.append([loc_0, loc_1, loc_2])
+                        per_m_fcs.append([fc_0, fc_1, fc_2])
+                    if valid_ct:
+                        raw_candidates.append((
+                            10, f"{res_tag}:cterm", "cterm", ct_labels, z_acc, per_m_locs, per_m_fcs,
+                            {"chain": ch_id, "seqnum": seq_num, "icode": ic_id, "resname": rn_raw, "init_mode": "cooh"},
+                        ))
+            elif has_amide_ct:
+                ct_labels = ("CONH2_as_built", "CONH2_flip_180", "COO-")
+                per_m_locs, per_m_fcs = [], []
+                z_acc = np.zeros(3, dtype=np.float64)
+                valid_ct = True
+                has_hxt_pdb = ("HXT1" in exp_h_set and "HXT2" in exp_h_set)
+                for m_i in range(M):
+                    am = conf_res[m_i][rk]["atoms"]
+                    wm = float(mw[m_i])
+                    p_ca = am["CA"][0]
+                    p_c = am["C"][0]
+                    o_key = "O" if "O" in am else "OXT"
+                    p_o, _, b_o = am[o_key]
+                    p_n, _, b_n = am["NXT"]
+                    hs_0 = [am["HXT1"][0], am["HXT2"][0]] if ("HXT1" in am and "HXT2" in am) else _amide_nh2_protons(p_n, p_c, p_o, r_nh=D_NH_SP2)
+                    hs_1 = _amide_nh2_protons(p_o, p_c, p_n, r_nh=D_NH_SP2)
+                    if len(hs_0) < 2 or len(hs_1) < 2:
+                        valid_ct = False
+                        break
+                    loc_0 = [(p_o, 0), (p_n, 3), (hs_0[0], 4), (hs_0[1], 4)]
+                    loc_1 = [(p_n, 0), (p_o, 3), (hs_1[0], 4), (hs_1[1], 4)]
+                    loc_2 = [(p_o, 0), (p_n, 1)]
+                    if use_lp:
+                        loc_0.extend(_sp2_oxygen_lps(p_o, p_c, p_n, p_ca, 10))
+                        loc_1.extend(_sp2_oxygen_lps(p_n, p_c, p_o, p_ca, 10))
+                        loc_2.extend(_sp2_oxygen_lps(p_o, p_c, p_n, p_ca, 10))
+                        loc_2.extend(_sp2_oxygen_lps(p_n, p_c, p_o, p_ca, 11))
+                    fc_0 = [(p_o, "O", b_o, wm), (p_n, "N", b_n, wm)]
+                    fc_1 = [(p_n, "O", b_n, wm), (p_o, "N", b_o, wm)]
+                    fc_2 = [(p_o, "O", b_o, wm), (p_n, "O", b_n, wm)]
+                    if pdb_has_explicit_h:
+                        if has_hxt_pdb:
+                            fc_0.extend([(hs_0[0], "H", 1.2 * b_n, wm), (hs_0[1], "H", 1.2 * b_n, wm)])
+                        fc_1.extend([(hs_1[0], "H", 1.2 * b_o, wm), (hs_1[1], "H", 1.2 * b_o, wm)])
+                    zp0 = 0.45 + _hbond_donor_bonus(p_n, hs_0[0], ruid) + _hbond_donor_bonus(p_n, hs_0[1], ruid) - _acceptor_clash_penalty(p_o, ruid)
+                    zp1 = _hbond_donor_bonus(p_o, hs_1[0], ruid) + _hbond_donor_bonus(p_o, hs_1[1], ruid) - _acceptor_clash_penalty(p_n, ruid)
+                    zp2 = -0.25 - _acceptor_clash_penalty(p_o, ruid) - _acceptor_clash_penalty(p_n, ruid)
+                    z_acc += wm * np.array([zp0, zp1, zp2], dtype=np.float64)
+                    per_m_locs.append([loc_0, loc_1, loc_2])
+                    per_m_fcs.append([fc_0, fc_1, fc_2])
+                if valid_ct:
+                    raw_candidates.append((
+                        10, f"{res_tag}:cterm", "cterm", ct_labels, z_acc, per_m_locs, per_m_fcs,
+                        {"chain": ch_id, "seqnum": seq_num, "icode": ic_id, "resname": rn_raw, "init_mode": "amide"},
+                    ))
+
+    # Prioritize highest-leverage chemical sites (ASN/GLN flips, C-term amides, & HIS flips/tautomers first)
     raw_candidates.sort(key=lambda x: -x[0])
     raw_candidates = raw_candidates[:int(max_sites)]
 
     sites = []
     alt_records = []
     z_cursor = 0
-    for _prio, res_tag, fam, state_labels, z_prior, locs, fcs, meta in raw_candidates:
-        o_ref, h_ref, st_ref = _local_asu_fields(grid, tree_pts, locs[0], spec.n_types, spec.use_hpol)
+    for _prio, res_tag, fam, state_labels, z_prior, per_m_locs, per_m_fcs, meta in raw_candidates:
+        n_states = len(state_labels)
+        n_alt = n_states - 1
+
+        # Group conformers sharing identical rounded local geometry (K_u == 1 for single-conformer residues -> fast path!)
+        grp_map = {}
+        grp_order = []
+        for m_i in range(M):
+            sig = tuple(
+                (round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(pt[2]), 4), int(tp))
+                for st_l in per_m_locs[m_i] for pt, tp in st_l
+            )
+            if sig not in grp_map:
+                grp_map[sig] = [m_i]
+                grp_order.append(sig)
+            else:
+                grp_map[sig].append(m_i)
+
+        is_single_geom = (len(grp_order) == 1)
+        all_fc_0 = [spec_a for m_i in range(M) for spec_a in per_m_fcs[m_i][0]]
         fc_ref = (
-            _calc_atom_list_fcalc(grid.cell, grid.sg, hkl, stol2, fcs[0], ff_cache)
+            _calc_atom_list_fcalc(grid.cell, grid.sg, hkl, stol2, all_fc_0, ff_cache)
             if (hkl is not None and stol2 is not None) else None
         )
-        n_alt = len(locs) - 1
+
+        # Precompute reference state-0 ASU fields for each unique conformer geometry group
+        ref_fields_by_grp = []
+        for sig in grp_order:
+            m0 = grp_map[sig][0]
+            ref_fields_by_grp.append(_local_asu_fields(grid, tree_pts, per_m_locs[m0][0], spec.n_types, spec.use_hpol))
+
         any_effect = False
         site_alts = []
-        for s in range(1, len(locs)):
-            o_s, h_s, st_s = _local_asu_fields(grid, tree_pts, locs[s], spec.n_types, spec.use_hpol)
-            u_o, csr_o = _diff_sparse_matrix(o_s, o_ref, n_pmf)
-            u_h, csr_h = _diff_sparse_matrix(h_s, h_ref, n_hpol) if spec.use_hpol else (
-                np.zeros(0, dtype=np.int32), csr_matrix((0, max(n_hpol, 1)), dtype=np.float64)
-            )
-            u_st, d_st = _diff_sparse_vec(st_s, st_ref) if spec.use_hpol else (
-                np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
-            )
+        for s in range(1, n_states):
+            all_fc_s = [spec_a for m_i in range(M) for spec_a in per_m_fcs[m_i][s]]
             dfc = (
-                _calc_atom_list_fcalc(grid.cell, grid.sg, hkl, stol2, fcs[s], ff_cache) - fc_ref
+                _calc_atom_list_fcalc(grid.cell, grid.sg, hkl, stol2, all_fc_s, ff_cache) - fc_ref
                 if fc_ref is not None else None
             )
-            if len(u_o) > 0 or len(u_h) > 0 or (dfc is not None and float(np.max(np.abs(dfc))) > 1e-6):
-                any_effect = True
-            site_alts.append({
-                "u_o": u_o, "csr_o": csr_o,
-                "u_h": u_h, "csr_h": csr_h,
-                "u_st": u_st, "d_st": d_st,
-                "dfc": dfc,
-                "state_label": state_labels[s],
-                "res_tag": res_tag,
-                "family": fam,
-            })
+            if is_single_geom:
+                o_ref, h_ref, st_ref = ref_fields_by_grp[0]
+                o_s, h_s, st_s = _local_asu_fields(grid, tree_pts, per_m_locs[0][s], spec.n_types, spec.use_hpol)
+                u_o, csr_o = _diff_sparse_matrix(o_s, o_ref, n_pmf)
+                u_h, csr_h = _diff_sparse_matrix(h_s, h_ref, n_hpol) if spec.use_hpol else (
+                    np.zeros(0, dtype=np.int32), csr_matrix((0, max(n_hpol, 1)), dtype=np.float64)
+                )
+                u_st, d_st = _diff_sparse_vec(st_s, st_ref) if spec.use_hpol else (
+                    np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
+                )
+                if len(u_o) > 0 or len(u_h) > 0 or (dfc is not None and float(np.max(np.abs(dfc))) > 1e-6):
+                    any_effect = True
+                site_alts.append({
+                    "groups": None,
+                    "u_o": u_o, "csr_o": csr_o,
+                    "u_h": u_h, "csr_h": csr_h,
+                    "u_st": u_st, "d_st": d_st,
+                    "dfc": dfc,
+                    "state_label": state_labels[s],
+                    "res_tag": res_tag,
+                    "family": fam,
+                })
+            else:
+                groups_s = []
+                for g_i, sig in enumerate(grp_order):
+                    m_list = grp_map[sig]
+                    m0 = m_list[0]
+                    o_ref, h_ref, st_ref = ref_fields_by_grp[g_i]
+                    o_s, h_s, st_s = _local_asu_fields(grid, tree_pts, per_m_locs[m0][s], spec.n_types, spec.use_hpol)
+                    u_o, csr_o = _diff_sparse_matrix(o_s, o_ref, n_pmf)
+                    u_h, csr_h = _diff_sparse_matrix(h_s, h_ref, n_hpol) if spec.use_hpol else (
+                        np.zeros(0, dtype=np.int32), csr_matrix((0, max(n_hpol, 1)), dtype=np.float64)
+                    )
+                    u_st, d_st = _diff_sparse_vec(st_s, st_ref) if spec.use_hpol else (
+                        np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)
+                    )
+                    if len(u_o) > 0 or len(u_h) > 0 or len(u_st) > 0:
+                        any_effect = True
+                        groups_s.append({
+                            "m_idx": np.asarray(m_list, dtype=np.int32),
+                            "u_o": u_o, "csr_o": csr_o,
+                            "u_h": u_h, "csr_h": csr_h,
+                            "u_st": u_st, "d_st": d_st,
+                        })
+                if dfc is not None and float(np.max(np.abs(dfc))) > 1e-6:
+                    any_effect = True
+                site_alts.append({
+                    "groups": groups_s,
+                    "u_o": np.zeros(0, dtype=np.int32), "csr_o": None,
+                    "u_h": np.zeros(0, dtype=np.int32), "csr_h": None,
+                    "u_st": np.zeros(0, dtype=np.int32), "d_st": np.zeros(0, dtype=np.float64),
+                    "dfc": dfc,
+                    "state_label": state_labels[s],
+                    "res_tag": res_tag,
+                    "family": fam,
+                })
         if not any_effect:
             continue
         sl = slice(z_cursor, z_cursor + n_alt)
@@ -820,116 +1296,6 @@ def build_chemical_site_basis(
         alt_records.extend(site_alts)
 
     return ChemicalSiteBasis(sites, alt_records, n_pmf, n_hpol)
-
-
-def _pullback_oz_and_pauli_to_Usol(spec: WaterFieldSpec, grid: ASUGrid, mw: np.ndarray,
-                                   U_sol: np.ndarray, v_oz, w_tet, tape, dL_dgO_m: np.ndarray, w_fft: int = 1):
-    """Exact reverse-mode pullback of `_run_oz_and_pauli_forward` returning `(dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet)`."""
-    g0_m, alpha, step_tape, cav_cache, F_hbs = tape
-    n_asu = grid.n_asu
-
-    dL_dg_cur = np.asarray(dL_dgO_m, dtype=np.float64)
-    if spec.use_pauli_cap and cav_cache is not None:
-        g_raw_m, n_cav_asu, inv_D, K_cav_conj, vox_mol_c = cav_cache
-        dL_dgraw_m = dL_dg_cur * inv_D[None, :]
-        dL_dDcav = -np.sum(dL_dg_cur * g_raw_m, axis=0) * (inv_D * inv_D)
-        dL_dncav_asu = dL_dDcav * expit(BETA_CAV * (n_cav_asu - N_CAV_MAX))
-        dL_dncav_3d = grid.asu_to_full_3d(dL_dncav_asu / grid.orbit_mult)
-        dL_dgraw_3d = vox_mol_c * sp_fft.irfftn(
-            K_cav_conj * sp_fft.rfftn(dL_dncav_3d, axes=(0, 1, 2), workers=w_fft),
-            s=grid.shape, axes=(0, 1, 2), workers=w_fft,
-        )
-        dL_dgraw_bar = grid.full_3d_to_asu_grad(dL_dgraw_3d)
-        dL_dg_cur = dL_dgraw_m + np.outer(mw, dL_dgraw_bar)
-
-    dL_dUsol = np.zeros_like(U_sol, dtype=np.float64)
-    grad_logit_alpha = 0.0
-    grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
-    grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
-
-    if spec.use_oz:
-        K_steps = len(step_tape)
-        eta = 1.0 if K_steps == 1 else OZ_DAMP
-        vox_mol = (float(grid.cell.volume) / float(grid.nvox)) * float(grid.n_bulk)
-        xi_bulk = math.log(2.0) / 4.0
-        W_hat = np.tensordot(v_oz, grid.oz_kernels[:spec.n_oz], axes=(0, 0))
-
-        if spec.use_tet_oz:
-            w_frust, w_tcoop, w_nc, raw_bsol = [float(x) for x in w_tet]
-            dsig_bsol = float(expit(raw_bsol))
-            tk = grid.get_tet_kernels()
-            rho_sol_3d = (
-                sp_fft.irfftn(F_hbs, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-                if F_hbs is not None else None
-            )
-        else:
-            w_frust = w_tcoop = w_nc = dsig_bsol = 0.0
-            tk = None
-            rho_sol_3d = None
-
-        dL_ddU_cum_next = np.zeros(n_asu, dtype=np.float64)
-        for s in range(K_steps - 1, -1, -1):
-            g_in_bar, psi_xi_3d, tet_cache, U_tot_s, g_m_s = step_tape[s]
-            dg_dU, dg_dz = _dg_dU_and_dz0(g_m_s, U_tot_s, spec.use_langmuir, alpha)
-            dL_dUtot_s = dL_dg_cur * dg_dU
-            if spec.use_langmuir:
-                grad_logit_alpha += float(np.sum(dL_dg_cur * dg_dz))
-            dL_dUsol += dL_dUtot_s
-
-            dL_ddU_cum_s = dL_ddU_cum_next + np.sum(dL_dUtot_s, axis=0)
-            dL_ddU_step_asu = eta * dL_ddU_cum_s
-            dL_ddU_cum_prev = (1.0 - eta) * dL_ddU_cum_s
-
-            G3 = grid.asu_to_full_3d(dL_ddU_step_asu / grid.orbit_mult)
-            sum_G3 = float(np.sum(G3)) if spec.zero_bulk_offset else 0.0
-
-            for q in range(spec.n_oz):
-                grad_voz[q] += float(np.sum(G3 * psi_xi_3d[q]))
-                if spec.zero_bulk_offset:
-                    grad_voz[q] -= sum_G3 * xi_bulk * float(grid.oz_dc[q])
-
-            F_G3 = sp_fft.rfftn(G3, axes=(0, 1, 2), workers=w_fft)
-            dL_dxi_3d = sp_fft.irfftn(W_hat * F_G3, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-
-            if spec.use_tet_oz:
-                Nc, J1, Q2, den_f, A_frust, den_c, sat_nc, exp_af, T_coop = tet_cache
-                grad_wtet[0] += float(np.sum(G3 * A_frust)) - (sum_G3 * tk.A_frust_0 if spec.zero_bulk_offset else 0.0)
-                grad_wtet[1] += float(np.sum(G3 * T_coop)) - (sum_G3 * tk.T_coop_0 if spec.zero_bulk_offset else 0.0)
-                grad_wtet[2] += float(np.sum(G3 * sat_nc)) - (sum_G3 * tk.sat_nc_0 if spec.zero_bulk_offset else 0.0)
-
-                dG_dA = G3 * (w_frust - 2.0 * w_tcoop * T_coop)
-                dG_dsat = G3 * (w_tcoop * exp_af + w_nc)
-                inv_denf = 1.0 / den_f
-                dG_dnum = dG_dA * inv_denf
-                dsat_dNc = (2.0 * Nc) / (den_c * den_c)
-                dG_dNc = dG_dsat * dsat_dNc - dG_dA * (2.0 * Nc * A_frust * inv_denf)
-
-                F_adj_hb = tk.K0_conj * sp_fft.rfftn(dG_dNc, axes=(0, 1, 2), workers=w_fft)
-                dG_dJ1 = (4.0 / 3.0) * dG_dnum[None, ...] * J1
-                F_adj_hb = F_adj_hb + np.sum(
-                    tk.K1_conj * sp_fft.rfftn(dG_dJ1, axes=(1, 2, 3), workers=w_fft), axis=0
-                )
-                dG_dQ2 = 2.0 * dG_dnum[None, ...] * Q2
-                F_adj_hb = F_adj_hb + np.sum(
-                    tk.K2_conj * sp_fft.rfftn(dG_dQ2, axes=(1, 2, 3), workers=w_fft), axis=0
-                )
-
-                dL_drho_hb_3d = sp_fft.irfftn(F_adj_hb, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-                dL_dxi_3d = dL_dxi_3d + vox_mol * dL_drho_hb_3d
-                if rho_sol_3d is not None:
-                    grad_wtet[3] += dsig_bsol * float(np.sum(dL_drho_hb_3d * rho_sol_3d))
-
-            dL_dxi_asu = grid.full_3d_to_asu_grad(dL_dxi_3d)
-            dL_dg_in_bar = dL_dxi_asu * expit(4.0 * (g_in_bar - 1.0))
-            dL_dg_cur = np.outer(mw, dL_dg_in_bar)
-            dL_ddU_cum_next = dL_ddU_cum_prev
-
-    dg0_dU, dg0_dz = _dg_dU_and_dz0(g0_m, U_sol, spec.use_langmuir, alpha)
-    dL_dUsol += dL_dg_cur * dg0_dU
-    if spec.use_langmuir:
-        grad_logit_alpha += float(np.sum(dL_dg_cur * dg0_dz))
-
-    return dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet
 
 
 def _eval_target_with_dfc(target: ReciprocalTarget, f_part: np.ndarray, dfc: np.ndarray = None,
@@ -1064,10 +1430,23 @@ def chem_loss_and_grad(
     if has_sites:
         for k, rec in enumerate(site_basis.alt_records):
             pk = float(p_alt[k])
-            du_k = rec["csr_o"] @ w_pmf if len(rec["u_o"]) else None
-            du_list.append(du_k)
-            if du_k is not None and pk > 0.0:
-                U_sol[:, rec["u_o"]] += pk * du_k[None, :]
+            if rec.get("groups") is not None:
+                du_grps = []
+                for grp in rec["groups"]:
+                    u_o = grp["u_o"]
+                    if len(u_o):
+                        du_g = grp["csr_o"] @ w_pmf
+                        du_grps.append(du_g)
+                        if pk > 0.0:
+                            U_sol[np.ix_(grp["m_idx"], u_o)] += pk * du_g[None, :]
+                    else:
+                        du_grps.append(None)
+                du_list.append(du_grps)
+            else:
+                du_k = rec["csr_o"] @ w_pmf if len(rec["u_o"]) else None
+                du_list.append(du_k)
+                if du_k is not None and pk > 0.0:
+                    U_sol[:, rec["u_o"]] += pk * du_k[None, :]
             if include_atomic_dfc and rec["dfc"] is not None and pk > 0.0:
                 dfc_tot = (pk * rec["dfc"]) if dfc_tot is None else (dfc_tot + pk * rec["dfc"])
 
@@ -1085,12 +1464,29 @@ def chem_loss_and_grad(
         if has_sites:
             for k, rec in enumerate(site_basis.alt_records):
                 pk = float(p_alt[k])
-                drh_k = rec["csr_h"] @ w_hpol if len(rec["u_h"]) else None
-                drh_list.append(drh_k)
-                if drh_k is not None and pk > 0.0:
-                    raw_h[:, rec["u_h"]] += pk * drh_k[None, :]
-                if len(rec["u_st"]) and pk > 0.0:
-                    lster[:, rec["u_st"]] += pk * rec["d_st"][None, :]
+                if rec.get("groups") is not None:
+                    drh_grps = []
+                    for grp in rec["groups"]:
+                        m_idx = grp["m_idx"]
+                        u_h = grp["u_h"]
+                        if len(u_h):
+                            drh_g = grp["csr_h"] @ w_hpol
+                            drh_grps.append(drh_g)
+                            if pk > 0.0:
+                                raw_h[np.ix_(m_idx, u_h)] += pk * drh_g[None, :]
+                        else:
+                            drh_grps.append(None)
+                        u_st = grp["u_st"]
+                        if len(u_st) and pk > 0.0:
+                            lster[np.ix_(m_idx, u_st)] += pk * grp["d_st"][None, :]
+                    drh_list.append(drh_grps)
+                else:
+                    drh_k = rec["csr_h"] @ w_hpol if len(rec["u_h"]) else None
+                    drh_list.append(drh_k)
+                    if drh_k is not None and pk > 0.0:
+                        raw_h[:, rec["u_h"]] += pk * drh_k[None, :]
+                    if len(rec["u_st"]) and pk > 0.0:
+                        lster[:, rec["u_st"]] += pk * rec["d_st"][None, :]
         ster_m = np.exp(lster)
         th_h = np.tanh(raw_h)
         gH_m_raw = ster_m * th_h
@@ -1104,7 +1500,8 @@ def chem_loss_and_grad(
         gO_m, gH_m = gO_m_raw, gH_m_raw
 
     g_hat, B_eff_asu, pb_render = renderer.render_and_pullback(
-        gO_m, gH_m, mw, z_mob_m, scale_k=1.0, compute_grad=compute_grad
+        gO_m, gH_m, mw, z_mob_m, scale_k=1.0, compute_grad=compute_grad,
+        b_intr_asu=getattr(ds, "B_intr_asu", None),
     )
     g_eff_asu = (g_hat * keep_asu) if (displace_mode == "post" and keep_asu is not None) else g_hat
     rho_3d = grid.asu_to_full_3d(g_eff_asu) * RHO_BULK
@@ -1157,13 +1554,27 @@ def chem_loss_and_grad(
         if has_sites:
             for k, rec in enumerate(site_basis.alt_records):
                 pk = float(p_alt[k])
-                if len(rec["u_h"]):
-                    sub_r = dL_draw_sum[rec["u_h"]]
-                    dL_dp_alt[k] += float(np.dot(sub_r, drh_list[k]))
-                    if pk > 0.0:
-                        gw_h_sparse = gw_h_sparse + pk * (sub_r @ rec["csr_h"])
-                if len(rec["u_st"]):
-                    dL_dp_alt[k] += float(np.dot(dL_dlster_sum[rec["u_st"]], rec["d_st"]))
+                if rec.get("groups") is not None:
+                    for grp, drh_g in zip(rec["groups"], drh_list[k]):
+                        m_idx = grp["m_idx"]
+                        u_h = grp["u_h"]
+                        if len(u_h) and drh_g is not None:
+                            sub_r = np.sum(dL_draw[np.ix_(m_idx, u_h)], axis=0)
+                            dL_dp_alt[k] += float(np.dot(sub_r, drh_g))
+                            if pk > 0.0:
+                                gw_h_sparse = gw_h_sparse + pk * (sub_r @ grp["csr_h"])
+                        u_st = grp["u_st"]
+                        if len(u_st):
+                            sub_st = np.sum(dL_dlster[np.ix_(m_idx, u_st)], axis=0)
+                            dL_dp_alt[k] += float(np.dot(sub_st, grp["d_st"]))
+                else:
+                    if len(rec["u_h"]):
+                        sub_r = dL_draw_sum[rec["u_h"]]
+                        dL_dp_alt[k] += float(np.dot(sub_r, drh_list[k]))
+                        if pk > 0.0:
+                            gw_h_sparse = gw_h_sparse + pk * (sub_r @ rec["csr_h"])
+                    if len(rec["u_st"]):
+                        dL_dp_alt[k] += float(np.dot(dL_dlster_sum[rec["u_st"]], rec["d_st"]))
         grad_theta[i_hp:i_hp + spec.n_hpol] = gw_h_sparse
 
     dL_dUsol, g_alpha, g_voz, g_wtet = _pullback_oz_and_pauli_to_Usol(
@@ -1180,11 +1591,21 @@ def chem_loss_and_grad(
     if has_sites:
         for k, rec in enumerate(site_basis.alt_records):
             pk = float(p_alt[k])
-            if len(rec["u_o"]):
-                sub_u = dL_dU_sum[rec["u_o"]]
-                dL_dp_alt[k] += float(np.dot(sub_u, du_list[k]))
-                if pk > 0.0:
-                    gw_o_sparse = gw_o_sparse + pk * (sub_u @ rec["csr_o"])
+            if rec.get("groups") is not None:
+                for grp, du_g in zip(rec["groups"], du_list[k]):
+                    m_idx = grp["m_idx"]
+                    u_o = grp["u_o"]
+                    if len(u_o) and du_g is not None:
+                        sub_u = np.sum(dL_dUsol[np.ix_(m_idx, u_o)], axis=0)
+                        dL_dp_alt[k] += float(np.dot(sub_u, du_g))
+                        if pk > 0.0:
+                            gw_o_sparse = gw_o_sparse + pk * (sub_u @ grp["csr_o"])
+            else:
+                if len(rec["u_o"]):
+                    sub_u = dL_dU_sum[rec["u_o"]]
+                    dL_dp_alt[k] += float(np.dot(sub_u, du_list[k]))
+                    if pk > 0.0:
+                        gw_o_sparse = gw_o_sparse + pk * (sub_u @ rec["csr_o"])
     grad_theta[:spec.n_pmf] = gw_o_sparse
 
     idx = spec.n_pmf
@@ -1227,60 +1648,254 @@ def chem_loss_and_grad(
 
 def apply_confident_chemistry_to_pdb(pdb_in_path: str, pdb_out_path: str, site_basis: ChemicalSiteBasis,
                                      site_probs, prob_thresh: float = 0.72, min_shift: float = 0.25):
-    """Write `pdb_out_path` applying high-confidence `ASN/GLN` 180-deg flips and `REMARK 3` chemistry annotations."""
-    st = gemmi.read_structure(str(pdb_in_path))
+    """Write `pdb_out_path` applying high-confidence `ASN/GLN` 180-deg flips, `HIS` ring flips & tautomers,
+    C-terminal `COO- <-> -CONH2` conversions, and `REMARK 3` chemistry annotations (single- and multi-altloc).
+    """
+    from .io import _sample_structure_for_target
+    st = _sample_structure_for_target(str(pdb_in_path))
     applied = []
     if site_basis is None or site_probs is None or len(st) == 0:
+        out_dir = os.path.dirname(os.path.abspath(pdb_out_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
         st.write_pdb(str(pdb_out_path))
         return applied
 
-    flip_lookup = {}
+    st_has_h = any(
+        a.occ > 0.0 and a.element.name.strip().upper() in ("H", "D")
+        for ch in st[0] for r in ch if r.name.strip().upper() not in ("HOH", "WAT", "DOD") for a in r
+    )
+
+    edits_by_res = {}
     for s_info, p_vec in zip(site_basis.sites, site_probs):
-        best_s = int(np.argmax(p_vec))
-        if best_s == 0:
-            continue
-        p_best = float(p_vec[best_s])
-        p_init = float(s_info["p0"][best_s])
-        if p_best < float(prob_thresh) or (p_best - p_init) < float(min_shift):
-            continue
+        labels = s_info["state_labels"]
+        p0 = s_info["p0"]
+        fam = s_info["family"]
         meta = s_info["meta"]
+        best_s = int(np.argmax(p_vec))
+        p_best = float(p_vec[best_s])
+        p_init = float(p0[best_s])
+
+        # For HIS, also check orientation-summed posterior (e.g. M_HID + M_HIP == QD mixture >= prob_thresh!)
+        his_orient_action = None
+        if fam == "his":
+            m_idxs = [i for i, lb in enumerate(labels) if lb.startswith("M_")]
+            p_idxs = [i for i, lb in enumerate(labels) if lb.startswith("P_")]
+            fl_idxs = [i for i, lb in enumerate(labels) if lb.startswith("flip_")]
+            p_m_sum = float(np.sum(p_vec[m_idxs])) if m_idxs else 0.0
+            p_p_sum = float(np.sum(p_vec[p_idxs])) if p_idxs else 0.0
+            mix_thr = min(float(prob_thresh), 0.68)
+            if m_idxs and p_m_sum >= mix_thr and p_m_sum >= 2.0 * p_p_sum:
+                p0_grp = float(np.sum(p0[m_idxs]))
+                dom_i = m_idxs[int(np.argmax(p_vec[m_idxs]))]
+                his_orient_action = ("unify_M", labels[dom_i], p_m_sum, p0_grp)
+            elif p_idxs and p_p_sum >= mix_thr and p_p_sum >= 2.0 * p_m_sum:
+                p0_grp = float(np.sum(p0[p_idxs]))
+                dom_i = p_idxs[int(np.argmax(p_vec[p_idxs]))]
+                his_orient_action = ("unify_P", labels[dom_i], p_p_sum, p0_grp)
+            elif fl_idxs and float(np.sum(p_vec[fl_idxs])) >= float(prob_thresh) and (
+                float(np.sum(p_vec[fl_idxs]) - np.sum(p0[fl_idxs])) >= float(min_shift)
+            ):
+                p_grp = float(np.sum(p_vec[fl_idxs]))
+                p0_grp = float(np.sum(p0[fl_idxs]))
+                dom_i = fl_idxs[int(np.argmax(p_vec[fl_idxs]))]
+                his_orient_action = ("flip_all", labels[dom_i], p_grp, p0_grp)
+
+        if his_orient_action is not None:
+            act_mode, to_lbl, p_eff, p0_eff = his_orient_action
+            rec = {
+                "res_tag": s_info["res_tag"],
+                "family": fam,
+                "from_state": labels[0],
+                "to_state": to_lbl,
+                "posterior": round(p_eff, 4),
+                "prior": round(p0_eff, 4),
+                "state_probs": {lb: round(float(pv), 4) for lb, pv in zip(labels, p_vec) if float(pv) >= 0.03},
+            }
+            applied.append(rec)
+            key = (meta["chain"], int(meta["seqnum"]), meta["icode"], meta["resname"])
+            edits_by_res.setdefault(key, []).append(("his", act_mode, to_lbl, meta))
+            continue
+
+        if best_s == 0 or p_best < float(prob_thresh) or (p_best - p_init) < float(min_shift):
+            continue
+        to_lbl = labels[best_s]
         rec = {
             "res_tag": s_info["res_tag"],
-            "family": s_info["family"],
-            "from_state": s_info["state_labels"][0],
-            "to_state": s_info["state_labels"][best_s],
+            "family": fam,
+            "from_state": labels[0],
+            "to_state": to_lbl,
             "posterior": round(p_best, 4),
             "prior": round(p_init, 4),
         }
         applied.append(rec)
-        if s_info["family"] == "asn_gln" and best_s == 1:
-            key = (meta["chain"], int(meta["seqnum"]), meta["icode"], meta["resname"])
-            flip_lookup[key] = meta
+        key = (meta["chain"], int(meta["seqnum"]), meta["icode"], meta["resname"])
+        if fam == "asn_gln" and best_s == 1:
+            edits_by_res.setdefault(key, []).append(("asn_gln", "flip_180", to_lbl, meta))
+        elif fam == "his":
+            edits_by_res.setdefault(key, []).append(("his", "taut_only", to_lbl, meta))
+        elif fam == "cterm":
+            edits_by_res.setdefault(key, []).append(("cterm", to_lbl, to_lbl, meta))
 
-    if flip_lookup:
+    if edits_by_res:
         for ch_idx, ch in enumerate(st[0]):
             ch_id = ch.name.strip() or f"#{ch_idx}"
             for r in ch:
                 ic_id = r.seqid.icode.strip() if r.seqid.icode != "\0" else ""
                 key = (ch_id, int(r.seqid.num), ic_id, r.name.strip().upper())
-                if key not in flip_lookup:
+                if key not in edits_by_res:
                     continue
-                meta = flip_lookup[key]
-                o_atoms = [a for a in r if a.name.strip().upper() == meta["o_name"]]
-                n_atoms = [a for a in r if a.name.strip().upper() == meta["n_name"]]
-                if len(o_atoms) == 1 and len(n_atoms) == 1:
-                    oa, na = o_atoms[0], n_atoms[0]
-                    old_o_pos = gemmi.Position(oa.pos.x, oa.pos.y, oa.pos.z)
-                    oa.pos = gemmi.Position(na.pos.x, na.pos.y, na.pos.z)
-                    na.pos = old_o_pos
-                    h1_nm, h2_nm = meta["h_names"]
-                    hs_flip = meta["hs_flip"]
-                    for a in r:
-                        an = a.name.strip().upper()
-                        if an == h1_nm:
-                            a.pos = gemmi.Position(*hs_flip[0])
-                        elif an == h2_nm:
-                            a.pos = gemmi.Position(*hs_flip[1])
+                # Group atoms in residue r by altloc (supporting both blank and multi-altloc A..Z)
+                alts_present = sorted({a.altloc for a in r if a.occ > 0.0})
+                non_blank_alts = [al for al in alts_present if al not in ("\0", " ")]
+                alt_keys = non_blank_alts if non_blank_alts else ["\0"]
+
+                for ed_fam, act_mode, to_lbl, meta in edits_by_res[key]:
+                    if ed_fam == "asn_gln":
+                        c_nm, o_nm, n_nm = meta["c_name"], meta["o_name"], meta["n_name"]
+                        h1_nm, h2_nm = meta["h_names"]
+                        for al in alt_keys:
+                            am_al = {a.name.strip().upper(): a for a in r if a.altloc in ("\0", " ", al)}
+                            if c_nm in am_al and o_nm in am_al and n_nm in am_al:
+                                oa, na, ca_c = am_al[o_nm], am_al[n_nm], am_al[c_nm]
+                                old_o_pos = gemmi.Position(oa.pos.x, oa.pos.y, oa.pos.z)
+                                old_o_b = float(oa.b_iso)
+                                oa.pos = gemmi.Position(na.pos.x, na.pos.y, na.pos.z)
+                                oa.b_iso = float(na.b_iso)
+                                na.pos = old_o_pos
+                                na.b_iso = old_o_b
+                                hs_new = _amide_nh2_protons(
+                                    np.array([na.pos.x, na.pos.y, na.pos.z]),
+                                    np.array([ca_c.pos.x, ca_c.pos.y, ca_c.pos.z]),
+                                    np.array([oa.pos.x, oa.pos.y, oa.pos.z]),
+                                )
+                                if len(hs_new) == 2:
+                                    if h1_nm in am_al and am_al[h1_nm].altloc == al:
+                                        am_al[h1_nm].pos = gemmi.Position(*hs_new[0])
+                                    if h2_nm in am_al and am_al[h2_nm].altloc == al:
+                                        am_al[h2_nm].pos = gemmi.Position(*hs_new[1])
+
+                    elif ed_fam == "his":
+                        taut_target = to_lbl.split("_")[-1] if "_" in to_lbl else to_lbl
+                        for al in alt_keys:
+                            am_al = {a.name.strip().upper(): a for a in r if a.altloc in ("\0", " ", al)}
+                            if not all(k in am_al for k in ("CA", "CB", "CG", "ND1", "CD2", "CE1", "NE2")):
+                                continue
+                            c2 = _dihedral_deg_np(
+                                [am_al["CA"].pos.x, am_al["CA"].pos.y, am_al["CA"].pos.z],
+                                [am_al["CB"].pos.x, am_al["CB"].pos.y, am_al["CB"].pos.z],
+                                [am_al["CG"].pos.x, am_al["CG"].pos.y, am_al["CG"].pos.z],
+                                [am_al["ND1"].pos.x, am_al["ND1"].pos.y, am_al["ND1"].pos.z],
+                            )
+                            do_swap = (
+                                (act_mode == "unify_M" and c2 > 0.0)
+                                or (act_mode == "unify_P" and c2 < 0.0)
+                                or (act_mode == "flip_all")
+                            )
+                            if do_swap:
+                                nd1_a, cd2_a = am_al["ND1"], am_al["CD2"]
+                                ce1_a, ne2_a = am_al["CE1"], am_al["NE2"]
+                                p_nd1_old = gemmi.Position(nd1_a.pos.x, nd1_a.pos.y, nd1_a.pos.z)
+                                b_nd1_old = float(nd1_a.b_iso)
+                                nd1_a.pos = gemmi.Position(cd2_a.pos.x, cd2_a.pos.y, cd2_a.pos.z)
+                                nd1_a.b_iso = float(cd2_a.b_iso)
+                                cd2_a.pos = p_nd1_old
+                                cd2_a.b_iso = b_nd1_old
+
+                                p_ce1_old = gemmi.Position(ce1_a.pos.x, ce1_a.pos.y, ce1_a.pos.z)
+                                b_ce1_old = float(ce1_a.b_iso)
+                                ne2_a_pos = gemmi.Position(ne2_a.pos.x, ne2_a.pos.y, ne2_a.pos.z)
+                                ne2_a_b = float(ne2_a.b_iso)
+                                ce1_a.pos = ne2_a_pos
+                                ce1_a.b_iso = ne2_a_b
+                                ne2_a.pos = p_ce1_old
+                                ne2_a.b_iso = b_ce1_old
+
+                                p_cg_np = np.array([am_al["CG"].pos.x, am_al["CG"].pos.y, am_al["CG"].pos.z])
+                                p_nd1_np = np.array([nd1_a.pos.x, nd1_a.pos.y, nd1_a.pos.z])
+                                p_cd2_np = np.array([cd2_a.pos.x, cd2_a.pos.y, cd2_a.pos.z])
+                                p_ce1_np = np.array([ce1_a.pos.x, ce1_a.pos.y, ce1_a.pos.z])
+                                p_ne2_np = np.array([ne2_a.pos.x, ne2_a.pos.y, ne2_a.pos.z])
+                                hd2_new = _sp2_bisector(p_cd2_np, p_cg_np, p_ne2_np, D_CH_AR)
+                                he1_new = _sp2_bisector(p_ce1_np, p_nd1_np, p_ne2_np, D_CH_AR)
+                                if "HD2" in am_al and hd2_new is not None:
+                                    am_al["HD2"].pos = gemmi.Position(*hd2_new)
+                                    am_al["HD2"].b_iso = 1.2 * float(cd2_a.b_iso)
+                                if "HE1" in am_al and he1_new is not None:
+                                    am_al["HE1"].pos = gemmi.Position(*he1_new)
+                                    am_al["HE1"].b_iso = 1.2 * float(ce1_a.b_iso)
+
+                            if st_has_h and taut_target in ("HID", "HIE", "HIP"):
+                                # Remove existing HD1/HE2 on this altloc and add target ring N-H
+                                for i_rm in range(len(r) - 1, -1, -1):
+                                    if r[i_rm].altloc == al and r[i_rm].name.strip().upper() in ("HD1", "HE2"):
+                                        del r[i_rm]
+                                p_cg_np = np.array([am_al["CG"].pos.x, am_al["CG"].pos.y, am_al["CG"].pos.z])
+                                p_nd1_np = np.array([am_al["ND1"].pos.x, am_al["ND1"].pos.y, am_al["ND1"].pos.z])
+                                p_cd2_np = np.array([am_al["CD2"].pos.x, am_al["CD2"].pos.y, am_al["CD2"].pos.z])
+                                p_ce1_np = np.array([am_al["CE1"].pos.x, am_al["CE1"].pos.y, am_al["CE1"].pos.z])
+                                p_ne2_np = np.array([am_al["NE2"].pos.x, am_al["NE2"].pos.y, am_al["NE2"].pos.z])
+                                if taut_target in ("HID", "HIP"):
+                                    hd1_p = _sp2_bisector(p_nd1_np, p_cg_np, p_ce1_np, D_NH_SP2)
+                                    if hd1_p is not None:
+                                        ah = gemmi.Atom()
+                                        ah.name = "HD1"
+                                        ah.element = gemmi.Element("H")
+                                        ah.altloc = al
+                                        ah.occ = float(am_al["ND1"].occ)
+                                        ah.b_iso = 1.2 * float(am_al["ND1"].b_iso)
+                                        ah.pos = gemmi.Position(*hd1_p)
+                                        r.add_atom(ah)
+                                if taut_target in ("HIE", "HIP"):
+                                    he2_p = _sp2_bisector(p_ne2_np, p_cd2_np, p_ce1_np, D_NH_SP2)
+                                    if he2_p is not None:
+                                        ah = gemmi.Atom()
+                                        ah.name = "HE2"
+                                        ah.element = gemmi.Element("H")
+                                        ah.altloc = al
+                                        ah.occ = float(am_al["NE2"].occ)
+                                        ah.b_iso = 1.2 * float(am_al["NE2"].b_iso)
+                                        ah.pos = gemmi.Position(*he2_p)
+                                        r.add_atom(ah)
+
+                    elif ed_fam == "cterm" and act_mode in ("CONH2_O_is_N", "CONH2_OXT_is_N"):
+                        orig_by_alt = {
+                            al: {a.name.strip().upper(): a for a in r if a.altloc in ("\0", " ", al)}
+                            for al in alt_keys
+                        }
+                        seen_n_objs = set()
+                        for al in alt_keys:
+                            am_al = orig_by_alt[al]
+                            if not all(k in am_al for k in ("C", "O", "OXT")):
+                                continue
+                            oa, oxta, ca_c = am_al["O"], am_al["OXT"], am_al["C"]
+                            if act_mode == "CONH2_O_is_N":
+                                # Old 'O' becomes amide nitrogen 'NXT'; old 'OXT' becomes neutral carbonyl 'O'
+                                oa.name = "NXT"
+                                oa.element = gemmi.Element("N")
+                                oxta.name = "O"
+                                oxta.element = gemmi.Element("O")
+                                n_atom, o_atom = oa, oxta
+                            else:
+                                oxta.name = "NXT"
+                                oxta.element = gemmi.Element("N")
+                                n_atom, o_atom = oxta, oa
+                            if st_has_h and id(n_atom) not in seen_n_objs:
+                                seen_n_objs.add(id(n_atom))
+                                hs_ct = _amide_nh2_protons(
+                                    np.array([n_atom.pos.x, n_atom.pos.y, n_atom.pos.z]),
+                                    np.array([ca_c.pos.x, ca_c.pos.y, ca_c.pos.z]),
+                                    np.array([o_atom.pos.x, o_atom.pos.y, o_atom.pos.z]),
+                                )
+                                for h_nm, h_pt in zip(("HXT1", "HXT2"), hs_ct):
+                                    ah = gemmi.Atom()
+                                    ah.name = h_nm
+                                    ah.element = gemmi.Element("H")
+                                    ah.altloc = n_atom.altloc
+                                    ah.occ = float(n_atom.occ)
+                                    ah.b_iso = 1.2 * float(n_atom.b_iso)
+                                    ah.pos = gemmi.Position(*h_pt)
+                                    r.add_atom(ah)
 
     for rec in applied:
         st.raw_remarks.append(
@@ -1466,17 +2081,22 @@ def fit_chemistry_blind_gated(
     site_shifts = []
     if has_sites and chosen_out.get("site_probs") is not None:
         for s_info, p_vec in zip(site_basis.sites, chosen_out["site_probs"]):
+            labels = s_info["state_labels"]
             best_s = int(np.argmax(p_vec))
             shift = float(p_vec[best_s] - s_info["p0"][best_s])
-            if best_s != 0 and (float(p_vec[best_s]) >= 0.50 or abs(shift) >= 0.15):
+            non_zero_shift = float(1.0 - p_vec[0] - (1.0 - s_info["p0"][0]))
+            if (best_s != 0 and (float(p_vec[best_s]) >= 0.50 or abs(shift) >= 0.15)) or (
+                float(1.0 - p_vec[0]) >= 0.65 and non_zero_shift >= 0.15
+            ):
                 site_shifts.append({
                     "res_tag": s_info["res_tag"],
                     "family": s_info["family"],
-                    "as_built": s_info["state_labels"][0],
-                    "favored": s_info["state_labels"][best_s],
+                    "as_built": labels[0],
+                    "favored": labels[best_s],
                     "p_favored": round(float(p_vec[best_s]), 4),
                     "p_prior": round(float(s_info["p0"][best_s]), 4),
                     "delta_p": round(shift, 4),
+                    "state_probs": {lb: round(float(pv), 4) for lb, pv in zip(labels, p_vec) if float(pv) >= 0.02},
                 })
         site_shifts.sort(key=lambda d: -d["p_favored"])
 

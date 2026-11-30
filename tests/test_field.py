@@ -21,7 +21,10 @@ from surfnturf.io import (
 
 class TestSurfNTurfField(unittest.TestCase):
     def test_pretrained_weights_bundle(self):
-        for variant in ("l2", "kl", "v1_l2", "v1_kl"):
+        self.assertEqual(get_pretrained_weights_path("l2"), get_pretrained_weights_path("v2_l2"))
+        self.assertEqual(get_pretrained_weights_path("default"), get_pretrained_weights_path("v2_l2"))
+        self.assertEqual(get_pretrained_weights_path("kl"), get_pretrained_weights_path("v2_kl"))
+        for variant in ("l2", "default", "kl", "v3_l2", "v3_kl", "v2_l2", "v2_kl", "v1_l2", "v1_kl"):
             p = get_pretrained_weights_path(variant)
             self.assertTrue(os.path.isfile(p))
             spec, theta = load_saved_spec_and_theta(variant)
@@ -36,6 +39,19 @@ class TestSurfNTurfField(unittest.TestCase):
                 self.assertFalse(spec.use_pauli_cap)
                 self.assertFalse(spec.zero_bulk_offset)
                 self.assertFalse(spec.use_epol)
+            elif variant.startswith("v3_"):
+                self.assertEqual(spec.n_params, 228)
+                self.assertEqual(spec.n_types, 13)
+                self.assertTrue(spec.use_lp)
+                self.assertTrue(spec.use_tet_oz)
+                self.assertEqual(spec.n_oz_steps, 4)
+                self.assertTrue(spec.use_pauli_cap)
+                self.assertTrue(spec.zero_bulk_offset)
+                self.assertFalse(spec.use_epol)
+                self.assertTrue(spec.use_cage)
+                self.assertTrue(spec.use_cond_oz)
+                self.assertTrue(spec.oz_phys_bounds)
+                self.assertTrue(spec.use_bintr)
             else:
                 self.assertEqual(spec.n_params, 219)
                 self.assertEqual(spec.n_types, 13)
@@ -45,6 +61,8 @@ class TestSurfNTurfField(unittest.TestCase):
                 self.assertTrue(spec.use_pauli_cap)
                 self.assertTrue(spec.zero_bulk_offset)
                 self.assertFalse(spec.use_epol)
+                self.assertFalse(spec.use_cage)
+                self.assertFalse(spec.use_bintr)
 
     def test_ion_typing_and_multichain_hip(self):
         # Chain 1 HIS 10 is doubly protonated (HIP, ND1-NE2 = 2.15 A); Chain 2 HIS 10 is neutral HIE 15 A away

@@ -22,11 +22,30 @@ from concurrent.futures import ThreadPoolExecutor
 import glob
 import math
 import os
+import warnings
 import numpy as np
 import gemmi
 from scipy import fft as sp_fft
 from scipy.spatial import cKDTree
 from scipy.special import expit
+
+from .accel import (
+    get_backend,
+    ensure_omp_lib,
+    accel_asu_to_full_3d,
+    accel_full_3d_to_asu_grad,
+    accel_full_3d_to_asu_mean,
+    accel_eval_pmf_tensors,
+    accel_eval_pmf_direct,
+    accel_eval_cage_pin_additive,
+    accel_eval_epol_additive,
+    accel_eval_sol_hb,
+    accel_oz_pauli_forward,
+    accel_oz_pauli_backward,
+    accel_blur_single_b_fwd,
+    accel_solv_to_fpart,
+    accel_fpart_grad_to_asu,
+)
 
 RHO_BULK = 0.3344          # pure liquid water electron density (e / A^3)
 R_OH = 0.9572              # water O-H bond length (A)
@@ -57,6 +76,28 @@ _COMPACT_IONS = {
     'CO', 'NI', 'CU', 'ZN', 'GA', 'SR', 'Y', 'ZR', 'MO', 'CD', 'IN', 'SN', 'LA', 'HG', 'PB',
 }
 _LARGE_POLAR_IONS = {'CL', 'BR', 'I', 'K', 'RB', 'CS', 'BA', 'TL'}
+_CTERM_AMIDE_CAPS = {'NHE', 'NH2', 'CT2'}
+_STD_AA_BASE = {
+    'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'CYX', 'GLN', 'GLU', 'GLY',
+    'HIS', 'HID', 'HIE', 'HIP', 'ILE', 'LEU', 'LYS', 'MET', 'MSE',
+    'PHE', 'PRO', 'SER', 'THR', 'TRP', 'TYR', 'VAL',
+}
+_RESNAME_ALIASES = {
+    'HSD': 'HID', 'HSE': 'HIE', 'HSP': 'HIP',
+    'CHID': 'HID', 'CHIE': 'HIE', 'CHIP': 'HIP', 'CHIS': 'HIS',
+    'NHID': 'HID', 'NHIE': 'HIE', 'NHIP': 'HIP', 'NHIS': 'HIS',
+    'ASH': 'ASP', 'GLH': 'GLU', 'LYN': 'LYS', 'CYM': 'CYS',
+}
+
+
+def _canon_aa_resname(resname: str) -> str:
+    """Normalize AMBER/CHARMM protonation & N/C-terminal residue aliases (e.g. CHID -> HID, HSE -> HIE)."""
+    r = resname.strip().upper()
+    if r in _RESNAME_ALIASES:
+        return _RESNAME_ALIASES[r]
+    if len(r) == 4 and r[0] in ('N', 'C') and r[1:] in _STD_AA_BASE:
+        return r[1:]
+    return r
 
 R_MIN = 1.40
 DR = 0.30
@@ -86,6 +127,16 @@ E_CUT = 7.50         # Crystal electric-field cutoff (A)
 LAMBDA_DEBYE = 5.50  # Screened crystal dielectric decay length (A)
 A_THOLE = 0.65       # Short-range Thole polarization damping length (A)
 E_UNIT = 0.10        # Characteristic electric field unit (e / A^2) for O(1) conditioning
+
+N_CAGE = 6           # 3D groove caging (opp, 3d) + directional H-bond lobes (don_pol, don_pos, bident_pos, acc_lp)
+CAGE_CUT = 4.90      # Cutoff radius for 3D groove-caging & directional H-bond tensor (A)
+N_BINTR = 3          # Intrinsic site thermal mobility B_intr(x; psi_B) parameters [raw_bmin, raw_db_surf, raw_gamma]
+_BINTR_LEVELS = 5.0 * (2.0 ** (np.arange(13, dtype=np.float64) - 3.0))
+_BINTR_Z0 = float(np.log(_BINTR_LEVELS[0]))
+_BINTR_DZ = float(np.log(2.0))
+_COND_C0 = 4.0       # Steric openness threshold in k_B T for conditional open-conformer OZ & PauliCap
+_COND_W0 = 0.75      # Smooth transition width in k_B T for open-conformer indicator
+_COND_SIG_REF = 1.0 / (1.0 + math.exp(-_COND_C0 / _COND_W0))
 
 _DEFAULT_CLASS_Q = np.array(
     [-0.57, -0.80, -0.60, -0.45, +0.31, +0.38, +0.15, -0.05, +0.05, -0.20, 0.0, 0.0, 0.0],
@@ -306,22 +357,37 @@ class ASUGrid:
         return self.f_water_0 * dw, self.f_H_0 * dw
 
     def asu_to_full_3d(self, arr_asu):
+        bk = get_backend()
+        if bk != 'python':
+            host_bk = 'omp' if ensure_omp_lib() is not None else bk
+            return accel_asu_to_full_3d(self, arr_asu, host_bk)
         return arr_asu[self.full_to_asu].reshape(self.shape)
 
     def full_3d_to_asu_grad(self, grad_3d):
+        bk = get_backend()
+        if bk != 'python':
+            host_bk = 'omp' if ensure_omp_lib() is not None else bk
+            return accel_full_3d_to_asu_grad(self, grad_3d, host_bk)
         return np.bincount(self.full_to_asu, grad_3d.ravel(), minlength=self.n_asu)
 
     def full_3d_to_asu_mean(self, arr_3d):
+        bk = get_backend()
+        if bk != 'python':
+            host_bk = 'omp' if ensure_omp_lib() is not None else bk
+            return accel_full_3d_to_asu_mean(self, arr_3d, host_bk)
         return np.bincount(self.full_to_asu, arr_3d.ravel(), minlength=self.n_asu) / self.orbit_mult
 
-    def sym_expand(self, xyz, margin=None, cutoff_A=R_CUT, dedup_self: bool = False):
+    def sym_expand(self, xyz, margin=None, cutoff_A=R_CUT, dedup_self: bool = False, dirs=None):
         """Expand Cartesian coordinates by all space-group and lattice images within `cutoff_A` of [0, 1)^3.
 
         When `dedup_self=True`, solute atoms whose symmetry self-images fall within 0.25 A of one another (e.g. within
         0.125 A of a 2-fold rotation axis) emit only one image per coincident self-orbit so PMF/OZ/Epol spline
         potentials are never multiplied 2x-6x. Pre-filtering stabilizers in O(n_ops * N) keeps high-symmetry groups fast.
+        When `dirs` (`shape (N, 3)`) is provided, rotates unit vectors by `O @ R @ F` and returns `(SX, Si, Sdirs)`.
         """
         if len(xyz) == 0:
+            if dirs is not None:
+                return np.zeros((0, 3)), np.zeros(0, dtype=np.int32), np.zeros((0, 3))
             return np.zeros((0, 3)), np.zeros(0, dtype=np.int32)
         m_vec = self.f_row_norms * (float(cutoff_A) + 0.05)
         if margin is not None:
@@ -338,7 +404,9 @@ class ASUGrid:
         ).reshape(-1, 3)
 
         f = np.asarray(xyz, dtype=np.float64) @ self.F.T
+        d_in = np.asarray(dirs, dtype=np.float64) if dirs is not None else None
         out_p, out_i = [], []
+        out_d = [] if d_in is not None else None
         lo = -m_vec[None, :]
         hi = 1.0 + m_vec[None, :]
         op_mats = [(np.array(op.rot, dtype=np.float64) / op.DEN, np.array(op.tran, dtype=np.float64) / op.DEN)
@@ -358,6 +426,7 @@ class ASUGrid:
         for R, t in op_mats:
             g = f @ R.T + t
             g -= np.floor(g)
+            d_rot = (d_in @ (self.O @ R @ self.F).T) if d_in is not None else None
             active_atom = None
             if spec_idx is not None:
                 gs = g[spec_idx]
@@ -378,8 +447,14 @@ class ASUGrid:
                 if np.any(m):
                     out_p.append(h[m] @ self.O.T)
                     out_i.append(np.nonzero(m)[0])
+                    if out_d is not None:
+                        out_d.append(d_rot[m])
         if not out_p:
+            if out_d is not None:
+                return np.zeros((0, 3)), np.zeros(0, dtype=np.int32), np.zeros((0, 3))
             return np.zeros((0, 3)), np.zeros(0, dtype=np.int32)
+        if out_d is not None:
+            return np.vstack(out_p), np.concatenate(out_i).astype(np.int32), np.vstack(out_d)
         return np.vstack(out_p), np.concatenate(out_i).astype(np.int32)
 
 
@@ -402,47 +477,68 @@ def assign_atom_partial_charges(atom_list, bonded_h_by_idx, bonded_hv_by_idx):
     n = len(atom_list)
     q = np.zeros(n, dtype=np.float64)
 
-    # Identify doubly protonated HIS/HIP rings and C-terminal COO- (C bonded to both O and OXT)
+    # Identify doubly protonated HIS/HIP rings and true C-terminal COO- (C bonded to O + OXT without an amide N)
     res_his_nd1_h = {}
     res_his_ne2_h = {}
     cterm_c_indices = set()
+    cterm_oxt_indices = set()
     for i, rec in enumerate(atom_list):
         rseq, res, name, elem, _ = rec[:5]
         ch_id, ic_id = _rec_chain_icode(rec)
-        rkey = (ch_id, rseq, ic_id, res.strip().upper())
+        rn_c = _canon_aa_resname(res)
+        rkey = (ch_id, rseq, ic_id, rn_c)
         an = name.strip().upper()
         el = elem.strip().upper()
-        if rkey[3] in ('HIS', 'HID', 'HIE', 'HIP') and el == 'N':
+        if rn_c in ('HIS', 'HID', 'HIE', 'HIP') and el == 'N':
             if an == 'ND1':
                 res_his_nd1_h[rkey] = len(bonded_h_by_idx[i]) > 0
             elif an == 'NE2':
                 res_his_ne2_h[rkey] = len(bonded_h_by_idx[i]) > 0
-        if an == 'OXT' and bonded_hv_by_idx[i]:
-            cterm_c_indices.add(bonded_hv_by_idx[i][0])
+        if an == 'OXT' and bonded_hv_by_idx[i] and len(bonded_h_by_idx[i]) == 0:
+            c_idx = bonded_hv_by_idx[i][0]
+            c_has_amide_n = any(atom_list[k][3].strip().upper() == 'N' for k in bonded_hv_by_idx[c_idx])
+            if not c_has_amide_n:
+                cterm_c_indices.add(c_idx)
+                cterm_oxt_indices.add(i)
+
+    def _is_cterm_amide_n(idx_n: int) -> bool:
+        rn_u = atom_list[idx_n][1].strip().upper()
+        an_u = atom_list[idx_n][2].strip().upper()
+        el_u = atom_list[idx_n][3].strip().upper()
+        if el_u != 'N':
+            return False
+        if rn_u in _CTERM_AMIDE_CAPS or an_u == 'NXT':
+            return True
+        if an_u == 'N' and len(bonded_h_by_idx[idx_n]) >= 2:
+            hv_names = {atom_list[k][2].strip().upper() for k in bonded_hv_by_idx[idx_n]}
+            if 'C' in hv_names and 'CA' not in hv_names:
+                return True
+        return False
 
     for i, rec in enumerate(atom_list):
         rseq, res, name, elem, _xyz = rec[:5]
         ch_id, ic_id = _rec_chain_icode(rec)
-        rkey = (ch_id, rseq, ic_id, res.strip().upper())
-        rn = rkey[3]
+        rn_raw = res.strip().upper()
+        rn = _canon_aa_resname(rn_raw)
+        rkey = (ch_id, rseq, ic_id, rn)
         an = name.strip().upper()
         el = elem.strip().upper()
         if el == 'D':
             el = 'H'
 
-        if rn in ('CL', 'BR', 'I', 'F'):
+        if rn_raw in ('CL', 'BR', 'I', 'F'):
             q[i] = -1.0
             continue
-        if rn in ('NA', 'K', 'LI', 'RB', 'CS'):
+        if rn_raw in ('NA', 'K', 'LI', 'RB', 'CS'):
             q[i] = +1.0
             continue
-        if rn in ('MG', 'ZN', 'CA', 'MN', 'FE', 'CU', 'CO', 'NI', 'SR', 'BA', 'CD'):
+        if rn_raw in ('MG', 'ZN', 'CA', 'MN', 'FE', 'CU', 'CO', 'NI', 'SR', 'BA', 'CD'):
             q[i] = +2.0
             continue
-        if rn in ('SO4', 'SUL'):
+        if rn_raw in ('SO4', 'SUL'):
             q[i] = 1.40 if el == 'S' else -0.850
             continue
-        if rn in ('PO4', 'PI'):
+        if rn_raw in ('PO4', 'PI'):
             q[i] = 1.36 if el == 'P' else -0.840
             continue
 
@@ -454,7 +550,16 @@ def assign_atom_partial_charges(atom_list, bonded_h_by_idx, bonded_hv_by_idx):
             q[i] = -0.7850
             continue
         if an == 'OXT':
-            q[i] = -0.7850
+            q[i] = -0.7850 if (i in cterm_oxt_indices) else -0.5679
+            continue
+
+        # Neutral C-terminal primary amide (-CONH2 via NHE/NH2 cap or NXT+HXT1/HXT2; N + 2H == 0.0000)
+        if _is_cterm_amide_n(i):
+            q[i] = -0.8400
+            continue
+        if el == 'H' and bonded_hv_by_idx[i] and _is_cterm_amide_n(bonded_hv_by_idx[i][0]):
+            n_nh = max(len(bonded_h_by_idx[bonded_hv_by_idx[i][0]]), 1)
+            q[i] = 0.8400 / n_nh
             continue
 
         # Topology-based N-terminal cationic amine (NH3+ / PRO NH2+), independent of H atom naming (H1/H2/H3 vs H/H2/H3)
@@ -462,9 +567,9 @@ def assign_atom_partial_charges(atom_list, bonded_h_by_idx, bonded_hv_by_idx):
         if an == 'N' and len(bonded_h_by_idx[i]) >= 2 and rn not in _na_names:
             q[i] = -0.2548 if rn == 'PRO' else -0.3000
             continue
-        if el in ('H', 'D') and bonded_hv_by_idx[i] and rn not in _na_names:
+        if el == 'H' and bonded_hv_by_idx[i] and rn not in _na_names:
             p_idx = bonded_hv_by_idx[i][0]
-            if atom_list[p_idx][2].strip().upper() == 'N' and len(bonded_h_by_idx[p_idx]) >= 2:
+            if atom_list[p_idx][2].strip().upper() == 'N' and len(bonded_h_by_idx[p_idx]) >= 2 and not _is_cterm_amide_n(p_idx):
                 n_nh = len(bonded_h_by_idx[p_idx])
                 q[i] = (1.0000 / n_nh) if rn == 'PRO' else (1.1562 / n_nh)
                 continue
@@ -687,15 +792,20 @@ def classify_conformer_atoms(atoms_list, two_type_heavy_only=False, use_lp=False
 
     his_nd1 = []
     his_ne2 = []
+    his_ring_has_h = set()
     for hi_local, idx_a in enumerate(heavy_idx):
         rec = atoms_list[idx_a]
         rseq, rname, aname, _, pos = rec[:5]
         ch_id, ic_id = _rec_chain_icode(rec)
-        if rname in ('HIS', 'HID', 'HIE', 'HIP') and nh_on_heavy[hi_local] >= 1:
-            if aname == 'ND1':
+        rn_c = _canon_aa_resname(rname)
+        an_u = aname.strip().upper()
+        if rn_c in ('HIS', 'HID', 'HIE', 'HIP') and nh_on_heavy[hi_local] >= 1:
+            if an_u == 'ND1':
                 his_nd1.append((hi_local, (ch_id, rseq, ic_id), pos))
-            elif aname == 'NE2':
+                his_ring_has_h.add((ch_id, rseq, ic_id))
+            elif an_u == 'NE2':
                 his_ne2.append((hi_local, (ch_id, rseq, ic_id), pos))
+                his_ring_has_h.add((ch_id, rseq, ic_id))
     hip_heavy_locals = set()
     for hi1, rkey1, p1 in his_nd1:
         for hi2, rkey2, p2 in his_ne2:
@@ -707,27 +817,55 @@ def classify_conformer_atoms(atoms_list, two_type_heavy_only=False, use_lp=False
                     hip_heavy_locals.add(hi1)
                     hip_heavy_locals.add(hi2)
 
-    has_any_h = len(hyd_idx) > 0
+    _all_metal_ions = _COMPACT_IONS | _LARGE_POLAR_IONS
     heavy_is_cationic = np.zeros(len(heavy_idx), dtype=bool)
     xyz_out, typ_out = [], []
 
     for hi_local, idx_a in enumerate(heavy_idx):
-        _, rname, aname, el_raw, pos = atoms_list[idx_a][:5]
+        rec = atoms_list[idx_a]
+        rseq, rname_raw, aname_raw, el_raw, pos = rec[:5]
+        ch_id, ic_id = _rec_chain_icode(rec)
+        rn_raw = rname_raw.strip().upper()
+        rname = _canon_aa_resname(rn_raw)
+        aname = aname_raw.strip().upper()
         el = el_raw.strip().upper()
         nh = nh_on_heavy[hi_local]
+
         if el == 'N':
-            if ((aname == 'N' and nh >= 2)
-                    or (rname == 'LYS' and aname == 'NZ')
+            is_cterm_amide_n = (rn_raw in _CTERM_AMIDE_CAPS) or (aname == 'NXT')
+            if not is_cterm_amide_n and aname == 'N' and nh >= 2 and tree_h is not None:
+                cov_nb = [
+                    atoms_list[heavy_idx[j]][2].strip().upper()
+                    for j in tree_h.query_ball_point(h_xyz[hi_local], 1.68)
+                    if j != hi_local
+                ]
+                if 'C' in cov_nb and 'CA' not in cov_nb:
+                    is_cterm_amide_n = True
+            if ((aname == 'N' and nh >= 2 and not is_cterm_amide_n)
+                    or (rname == 'LYS' and aname == 'NZ' and not (rn_raw == 'LYN' and 0 < nh <= 2))
                     or (rname == 'ARG' and aname in ('NE', 'NH1', 'NH2'))
                     or (hi_local in hip_heavy_locals)
-                    or (not has_any_h and rname == 'HIP' and aname in ('ND1', 'NE2'))):
+                    or ((ch_id, rseq, ic_id) not in his_ring_has_h and rname == 'HIP' and aname in ('ND1', 'NE2'))):
                 heavy_is_cationic[hi_local] = True
 
         if el == 'O':
-            if (aname in ('OXT', 'OP1', 'OP2', 'OP3', 'O1P', 'O2P', 'O3P')
-                    or (rname == 'ASP' and aname in ('OD1', 'OD2'))
-                    or (rname == 'GLU' and aname in ('OE1', 'OE2'))
-                    or (rname in ('SO4', 'PO4') and aname.startswith('O'))):
+            is_amide_oxt = False
+            if aname == 'OXT' and tree_h is not None and nh == 0:
+                c_nbrs = [
+                    j for j in tree_h.query_ball_point(h_xyz[hi_local], 1.65)
+                    if j != hi_local and heavy_elems[j] == 'C'
+                ]
+                if c_nbrs:
+                    c_j = c_nbrs[0]
+                    is_amide_oxt = any(
+                        k != c_j and heavy_elems[k] == 'N'
+                        for k in tree_h.query_ball_point(h_xyz[c_j], 1.68)
+                    )
+            if ((aname == 'OXT' and not is_amide_oxt and nh == 0)
+                    or aname in ('OP1', 'OP2', 'OP3', 'O1P', 'O2P', 'O3P')
+                    or (rname == 'ASP' and aname in ('OD1', 'OD2') and nh == 0)
+                    or (rname == 'GLU' and aname in ('OE1', 'OE2') and nh == 0)
+                    or (rn_raw in ('SO4', 'PO4') and aname.startswith('O'))):
                 t = 1
             elif (nh >= 1
                   or (rname == 'SER' and aname == 'OG')
@@ -740,10 +878,25 @@ def classify_conformer_atoms(atoms_list, two_type_heavy_only=False, use_lp=False
                 n_cov = sum(1 for j in nbrs if j != hi_local and heavy_elems[j] in ('C', 'P', 'S', 'SI', 'B', 'AS', 'SE'))
                 t = 2 if n_cov >= 2 else 0
         elif el == 'N':
-            if has_any_h:
-                t = 2 if (nh == 0 and rname in ('HIS', 'HID', 'HIE', 'HIP') and aname in ('ND1', 'NE2')) else 3
+            if rname in ('HIS', 'HID', 'HIE', 'HIP') and aname in ('ND1', 'NE2'):
+                if (ch_id, rseq, ic_id) in his_ring_has_h:
+                    t = 2 if nh == 0 else 3
+                else:
+                    # 0 ring N-H present on this HIS (e.g. heavy-only PDB or partial-H PDB with complete_h=False):
+                    # never default both nitrogens to anionic imidazolate HIS- unless coordinated to a metal ion!
+                    coord_metal = (
+                        tree_h is not None
+                        and any(
+                            j != hi_local and heavy_elems[j] in _all_metal_ions
+                            for j in tree_h.query_ball_point(h_xyz[hi_local], 2.45)
+                        )
+                    )
+                    if coord_metal and rname != 'HIP':
+                        t = 2
+                    else:
+                        t = 2 if (rname in ('HIS', 'HID') and aname == 'NE2') or (rname == 'HIE' and aname == 'ND1') else 3
             else:
-                t = 2 if (rname in ('HIS', 'HID') and aname == 'NE2') or (rname == 'HIE' and aname == 'ND1') else 3
+                t = 3
         elif el in ('S', 'SE'):
             t = 9
         elif el in _COMPACT_IONS:
@@ -1060,6 +1213,11 @@ def _compute_epol_additive_terms(grid: ASUGrid, tree_grid: cKDTree, xyz_real, ty
         return ex, ey, ez, e_self, lgate
     St_e = typ_real[Sei]
     Sq_e = q_real[Sei]
+    bk = get_backend()
+    if bk != 'python':
+        return accel_eval_epol_additive(grid, SE, St_e, Sq_e, bk)
+    if tree_grid is None:
+        tree_grid = cKDTree(grid.asu_xyz)
     nb_e = tree_grid.query_ball_point(SE, E_CUT)
     le = np.array([len(x) for x in nb_e], dtype=np.int32)
     if le.sum() == 0:
@@ -1108,10 +1266,372 @@ def _epol_features_from_additive(ex, ey, ez, e_self, lgate):
     return np.column_stack([f_mag, f_sq, f_coop])
 
 
+def _extract_member_bond_dirs(xyz, typ):
+    """Return `(N, 3)` unit bond/lobe directions for polar donor H (`4,5`) and lone pairs (`10..12`)."""
+    xyz_a = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
+    typ_a = np.asarray(typ, dtype=np.int32)
+    n = len(typ_a)
+    dirs = np.zeros((n, 3), dtype=np.float64)
+    if n == 0:
+        return dirs
+
+    don_hv = np.nonzero((typ_a == 0) | (typ_a == 1) | (typ_a == 2) | (typ_a == 3))[0]
+    pol_h = np.nonzero((typ_a == 4) | (typ_a == 5))[0]
+    if len(don_hv) > 0 and len(pol_h) > 0:
+        d_hv, idx_hv = cKDTree(xyz_a[don_hv]).query(xyz_a[pol_h])
+        ok = d_hv <= 1.38
+        if np.any(ok):
+            vec = xyz_a[pol_h[ok]] - xyz_a[don_hv[idx_hv[ok]]]
+            nrm = np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-8)
+            dirs[pol_h[ok]] = vec / nrm
+
+    acc_hv = np.nonzero((typ_a == 0) | (typ_a == 1) | (typ_a == 2))[0]
+    lp_idx = np.nonzero((typ_a == 10) | (typ_a == 11) | (typ_a == 12))[0]
+    if len(acc_hv) > 0 and len(lp_idx) > 0:
+        d_lp, idx_lp = cKDTree(xyz_a[acc_hv]).query(xyz_a[lp_idx])
+        ok_lp = d_lp <= 0.85
+        if np.any(ok_lp):
+            vec_l = xyz_a[lp_idx[ok_lp]] - xyz_a[acc_hv[idx_lp[ok_lp]]]
+            nrm_l = np.maximum(np.linalg.norm(vec_l, axis=1, keepdims=True), 1e-8)
+            dirs[lp_idx[ok_lp]] = vec_l / nrm_l
+    return dirs
+
+
+def _zero_cage_pin_additive(n_asu: int):
+    return tuple(np.zeros(n_asu, dtype=np.float64) for _ in range(18))
+
+
+def _cos_taper(r, r0, r1):
+    """Smooth C^1 cosine cutoff window: identically 1 for r <= r0 and 0 for r >= r1."""
+    span = np.maximum(np.asarray(r1, dtype=np.float64) - np.asarray(r0, dtype=np.float64), 1e-12)
+    t = np.clip((np.asarray(r, dtype=np.float64) - np.asarray(r0, dtype=np.float64)) / span, 0.0, 1.0)
+    return 0.5 * (1.0 + np.cos(math.pi * t))
+
+
+def _compute_cage_and_pin_additive(grid: ASUGrid, tree_grid: cKDTree, xyz_sub, typ_sub, dir_sub=None, two_type=False):
+    """Evaluate 18 strictly additive, C^1-cutoff-tapered 3D groove-caging, directional H-bond, and pinning accumulators."""
+    n_asu = grid.n_asu
+    if len(xyz_sub) == 0:
+        return _zero_cage_pin_additive(n_asu)
+    if dir_sub is None:
+        dir_sub = _extract_member_bond_dirs(xyz_sub, typ_sub)
+
+    SX, Si, Sd = grid.sym_expand(xyz_sub, cutoff_A=CAGE_CUT, dedup_self=True, dirs=dir_sub)
+    if len(SX) == 0:
+        return _zero_cage_pin_additive(n_asu)
+    St = typ_sub[Si]
+    bk = get_backend()
+    if bk != 'python':
+        return accel_eval_cage_pin_additive(grid, SX, St, Sd, two_type, bk)
+    if tree_grid is None:
+        tree_grid = cKDTree(grid.asu_xyz)
+    if two_type:
+        r_cut_cp = np.full(len(St), CAGE_CUT, dtype=np.float64)
+    else:
+        r_cut_cp = np.where(
+            (St == 4) | (St == 5), 2.86,
+            np.where(St == 8, 2.08, np.where(St >= 10, 2.96, CAGE_CUT)),
+        )
+    w_kd = max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+    pts = grid.asu_xyz
+
+    S0 = np.zeros(n_asu, dtype=np.float64)
+    S1x = np.zeros(n_asu, dtype=np.float64)
+    S1y = np.zeros(n_asu, dtype=np.float64)
+    S1z = np.zeros(n_asu, dtype=np.float64)
+    Mxx = np.zeros(n_asu, dtype=np.float64)
+    Myy = np.zeros(n_asu, dtype=np.float64)
+    Mzz = np.zeros(n_asu, dtype=np.float64)
+    Mxy = np.zeros(n_asu, dtype=np.float64)
+    Mxz = np.zeros(n_asu, dtype=np.float64)
+    Myz = np.zeros(n_asu, dtype=np.float64)
+    L_pol = np.zeros(n_asu, dtype=np.float64)
+    L_pos = np.zeros(n_asu, dtype=np.float64)
+    B_pos1 = np.zeros(n_asu, dtype=np.float64)
+    B_pos2 = np.zeros(n_asu, dtype=np.float64)
+    L_lp = np.zeros(n_asu, dtype=np.float64)
+    lgate = np.zeros(n_asu, dtype=np.float64)
+    tpin_hv = np.zeros(n_asu, dtype=np.float64)
+    pnear_raw = np.zeros(n_asu, dtype=np.float64)
+
+    chunk_sz = 256
+    for c0 in range(0, len(SX), chunk_sz):
+        c1 = min(c0 + chunk_sz, len(SX))
+        SX_c = SX[c0:c1]
+        St_c = St[c0:c1]
+        Sd_c = Sd[c0:c1]
+        nb = tree_grid.query_ball_point(SX_c, r_cut_cp[c0:c1], workers=w_kd)
+        lc = np.array([len(x) for x in nb], dtype=np.int32)
+        if lc.sum() == 0:
+            continue
+
+        ac = np.repeat(np.arange(len(SX_c), dtype=np.int32), lc)
+        pc = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
+        rij = pts[pc] - SX_c[ac]
+        d = np.maximum(np.linalg.norm(rij, axis=1), 1e-6)
+        ti = St_c[ac]
+        di = Sd_c[ac]
+
+        real_m = np.ones_like(ti, dtype=bool) if two_type else (ti < 10)
+        if np.any(real_m):
+            pr, dr, tr, rij_r = pc[real_m], d[real_m], ti[real_m], rij[real_m]
+            is_h = np.zeros_like(tr, dtype=bool) if two_type else ((tr == 4) | (tr == 5) | (tr == 8))
+            r_st = np.where(is_h, 1.32, 2.05)
+            cl = dr < (r_st + 0.75)
+            if np.any(cl):
+                tap_cl = _cos_taper(dr[cl], r_st[cl] + 0.35, r_st[cl] + 0.75)
+                lg = -np.logaddexp(0.0, -(dr[cl] - r_st[cl]) / 0.14) * tap_cl
+                lgate += np.bincount(pr[cl], weights=lg, minlength=n_asu)
+
+            hv_m = (~is_h) & (dr < CAGE_CUT)
+            if np.any(hv_m):
+                ph, dh, th, rij_h = pr[hv_m], dr[hv_m], tr[hv_m], rij_r[hv_m]
+                inv_dh = 1.0 / dh
+                ux = rij_h[:, 0] * inv_dh
+                uy = rij_h[:, 1] * inv_dh
+                uz = rij_h[:, 2] * inv_dh
+                tap_hv = _cos_taper(dh, 4.10, CAGE_CUT)
+                w_wall = np.exp(-0.5 * ((dh - 3.35) / 0.75) ** 2) * expit((dh - 2.05) / 0.15) * tap_hv
+                S0 += np.bincount(ph, weights=w_wall, minlength=n_asu)
+                S1x += np.bincount(ph, weights=w_wall * ux, minlength=n_asu)
+                S1y += np.bincount(ph, weights=w_wall * uy, minlength=n_asu)
+                S1z += np.bincount(ph, weights=w_wall * uz, minlength=n_asu)
+                Mxx += np.bincount(ph, weights=w_wall * ux * ux, minlength=n_asu)
+                Myy += np.bincount(ph, weights=w_wall * uy * uy, minlength=n_asu)
+                Mzz += np.bincount(ph, weights=w_wall * uz * uz, minlength=n_asu)
+                Mxy += np.bincount(ph, weights=w_wall * ux * uy, minlength=n_asu)
+                Mxz += np.bincount(ph, weights=w_wall * ux * uz, minlength=n_asu)
+                Myz += np.bincount(ph, weights=w_wall * uy * uz, minlength=n_asu)
+                pnear_raw += np.bincount(ph, weights=expit((4.40 - dh) / 0.45) * tap_hv, minlength=n_asu)
+
+                pol_hv = ((th == 0) if two_type else ((th == 0) | (th == 1) | (th == 2) | (th == 3))) & (dh < 4.15)
+                if np.any(pol_hv):
+                    pp, dp = ph[pol_hv], dh[pol_hv]
+                    w_tp = expit((3.25 - dp) / 0.20) * expit((dp - 2.25) / 0.15) * _cos_taper(dp, 3.65, 4.15)
+                    tpin_hv += np.bincount(pp, weights=w_tp, minlength=n_asu)
+
+        if not two_type:
+            don_m = ((ti == 4) | (ti == 5)) & (d < 2.85)
+            if np.any(don_m):
+                pd, dd, td, rij_d, bd = pc[don_m], d[don_m], ti[don_m], rij[don_m], di[don_m]
+                tap_d = _cos_taper(dd, 2.40, 2.85)
+                has_b = np.sum(bd * bd, axis=1) > 0.25
+                ct = np.where(has_b, np.maximum(0.0, np.sum(bd * rij_d, axis=1) / dd), 0.75)
+                ct2 = ct * ct
+                ct4 = ct2 * ct2
+                ct6 = ct4 * ct2
+                m4 = (td == 4)
+                if np.any(m4):
+                    l4 = ct6[m4] * np.exp(-0.5 * ((dd[m4] - 1.86) / 0.24) ** 2) * tap_d[m4]
+                    L_pol += np.bincount(pd[m4], weights=l4, minlength=n_asu)
+                m5 = (td == 5)
+                if np.any(m5):
+                    l5 = ct6[m5] * np.exp(-0.5 * ((dd[m5] - 1.80) / 0.25) ** 2) * tap_d[m5]
+                    L_pos += np.bincount(pd[m5], weights=l5, minlength=n_asu)
+                    b5 = ct4[m5] * np.exp(-0.5 * ((dd[m5] - 1.92) / 0.36) ** 2) * tap_d[m5]
+                    B_pos1 += np.bincount(pd[m5], weights=b5, minlength=n_asu)
+                    B_pos2 += np.bincount(pd[m5], weights=b5 * b5, minlength=n_asu)
+
+            lp_m = (ti >= 10) & (d < 2.95)
+            if np.any(lp_m):
+                pl, dl, rij_l, bl = pc[lp_m], d[lp_m], rij[lp_m], di[lp_m]
+                tap_lp = _cos_taper(dl, 2.50, 2.95)
+                has_bl = np.sum(bl * bl, axis=1) > 0.25
+                # Parent acceptor position is x_O = x_LP - D_LP * b_LP => x - x_O = rij_l + D_LP * b_LP
+                v_par = rij_l + D_LP * bl
+                r_par = np.maximum(np.linalg.norm(v_par, axis=1), 1e-6)
+                ctl = np.where(has_bl, np.maximum(0.0, np.sum(bl * v_par, axis=1) / r_par), 0.75)
+                ctl6 = (ctl * ctl) ** 3
+                alp = ctl6 * np.exp(-0.5 * ((r_par - 2.76) / 0.25) ** 2) * tap_lp
+                L_lp += np.bincount(pl, weights=alp, minlength=n_asu)
+
+    return (
+        S0, S1x, S1y, S1z, Mxx, Myy, Mzz, Mxy, Mxz, Myz,
+        L_pol, L_pos, B_pos1, B_pos2, L_lp, lgate, tpin_hv, pnear_raw,
+    )
+
+
+def _add_cage_pin_tuples(a, b):
+    return tuple(x + y for x, y in zip(a, b))
+
+
+def _cage_and_pin_from_additive(tup):
+    """Convert 18 additive arrays into `(cage_feats_6, tpin_m, pnear_m, g_core_m)`.
+
+    Geometry of `cage_opp` and `cage_3d` (`G5`):
+      - Single isolated atom (`|S1| = S0`, `Tr(M^2) = S0^2`): `cage_opp == 0` and `cage_3d == 0` identically.
+      - Opposing 2-wall groove (`+u, -u`): `S1 = 0`, maximizing `cage_opp = g_core * S0^2 / (1 + 0.25 * S0^2)`
+        (~4x larger than a flat multi-atom sheet where collinear wall normals retain `|S1| ~ 0.85 * S0`),
+        while collinear `M = S0 * u u^T` gives `cage_3d == 0`.
+      - 3D pocket / corner (`S0^2 - Tr(M^2) > 0`): `cage_3d` measures non-collinear multi-axis 3D enclosure.
+    """
+    (
+        S0, S1x, S1y, S1z, Mxx, Myy, Mzz, Mxy, Mxz, Myz,
+        L_pol, L_pos, B_pos1, B_pos2, L_lp, lgate, tpin_hv, pnear_raw,
+    ) = tup
+    g_core = np.exp(np.clip(lgate, -60.0, 0.0))
+    s0_sq = S0 * S0
+    inv_den = 1.0 / (1.0 + 0.25 * s0_sq)
+    s1_sq = S1x * S1x + S1y * S1y + S1z * S1z
+    tr_m2 = Mxx * Mxx + Myy * Myy + Mzz * Mzz + 2.0 * (Mxy * Mxy + Mxz * Mxz + Myz * Myz)
+
+    cage_opp = g_core * np.maximum(0.0, s0_sq - s1_sq) * inv_den
+    cage_3d = g_core * np.maximum(0.0, s0_sq - tr_m2) * inv_den
+    f_pol = g_core * np.tanh(0.85 * L_pol)
+    f_pos = g_core * np.tanh(0.85 * L_pos)
+    f_bid = g_core * np.tanh(1.25 * np.maximum(0.0, B_pos1 * B_pos1 - B_pos2))
+    f_lp = g_core * np.tanh(0.85 * L_lp)
+
+    cage_feats = np.column_stack([cage_opp, cage_3d, f_pol, f_pos, f_bid, f_lp])
+    tpin = tpin_hv + 1.20 * (L_pol + L_pos + L_lp) + 0.35 * cage_opp + 0.25 * cage_3d
+    pnear = 1.0 - np.exp(-0.60 * pnear_raw)
+    return cage_feats, tpin, pnear, g_core
+
+
+def _reduce_pin_and_near_asu(tpin_m, pnear_m, gcore_m, mw):
+    """Accessibility-weighted reduction of per-conformer `(tpin_m, pnear_m)` to `(T_pin_asu, P_near_asu)`."""
+    mw_col = np.asarray(mw, dtype=np.float64)[:, None]
+    w_open = mw_col * (1e-3 + gcore_m)
+    w_norm = w_open / np.sum(w_open, axis=0, keepdims=True)
+    T_pin_asu = np.sum(w_norm * tpin_m, axis=0)
+    P_near_asu = np.sum(mw_col * pnear_m, axis=0)
+    return T_pin_asu, P_near_asu
+
+
+def eval_bintr_asu_and_pullback(n_asu: int, T_pin_asu, P_near_asu, psi_bintr, warn_missing: bool = False):
+    """Evaluate coordinate-only intrinsic thermal mobility `B_intr(x; psi_bintr)` (`>= 0`) and `dL/d(psi_bintr)`.
+
+    `fac_surf = P_near * exp(-gam * T_pin) + (1 - P_near)` approaches `1.0` in open bulk (`P_near -> 0`),
+    giving `B_intr(inf) = b_min + db_surf` consistently across code and documentation (`G3`).
+    """
+    p0, p1, p2 = [float(x) for x in psi_bintr]
+    s0 = float(expit(p0)); ds0 = s0 * (1.0 - s0); b_min = 6.0 * s0
+    s1 = float(expit(p1)); ds1 = s1 * (1.0 - s1); db_surf = 38.0 * s1
+    s2 = float(expit(p2)); ds2 = s2 * (1.0 - s2); gam = 0.20 + 2.30 * s2
+
+    if warn_missing and (T_pin_asu is None or P_near_asu is None):
+        warnings.warn(
+            "WaterFieldSpec.use_bintr=True evaluated without T_pin_asu/P_near_asu on DatasetBundle; "
+            "pass include_bintr=True to build_asu_features / fast_build_asu_and_mobility.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    T_pin = np.zeros(n_asu, dtype=np.float64) if T_pin_asu is None else np.asarray(T_pin_asu, dtype=np.float64)
+    P_near = np.ones(n_asu, dtype=np.float64) if P_near_asu is None else np.asarray(P_near_asu, dtype=np.float64)
+
+    e_pin = np.exp(-gam * T_pin)
+    fac_surf = P_near * e_pin + (1.0 - P_near)
+    B_intr = b_min + db_surf * fac_surf
+
+    def pullback_psi(dL_dBintr):
+        dB = np.asarray(dL_dBintr, dtype=np.float64)
+        g0 = float(np.sum(dB)) * 6.0 * ds0
+        g1 = float(np.sum(dB * fac_surf)) * 38.0 * ds1
+        g2 = float(np.sum(dB * (-db_surf * P_near * T_pin * e_pin))) * 2.30 * ds2
+        return np.array([g0, g1, g2], dtype=np.float64)
+
+    return B_intr, pullback_psi
+
+
+def _render_bintr_and_pullback(grid: ASUGrid, gO_bar, gH_bar, T_pin_asu, P_near_asu,
+                               psi_bintr, B_map: float, need_grad: bool = False, fft_workers: int = 1,
+                               warn_missing: bool = False):
+    """Render `(gO_bar, gH_bar)` with spatially varying `B_tot(x) = max(B_map, 0.65) + B_intr(x; psi_bintr)`.
+
+    Uses a 13-level Catmull-Rom log-B partition of unity (`sum_k c_k(z) === 1.000000`), conserving unit-cell
+    electrons `F000` to `< 1e-15` while allowing rigid multi-H-bond clefts to stay sharp (`B ~ 6.5 A^2`) and
+    untethered surface/channel solvent to broaden smoothly.
+    """
+    n_asu = grid.n_asu
+    B_intr, pb_psi = eval_bintr_asu_and_pullback(
+        n_asu, T_pin_asu, P_near_asu, psi_bintr, warn_missing=warn_missing
+    )
+    B_map_eff = max(float(B_map), 0.65)
+    B_tot = B_map_eff + B_intr
+
+    z_raw = np.log(B_tot)
+    z_hi = math.log(1200.0)
+    z = z_hi - softplus(z_hi - z_raw, beta=20.0)
+    dz_dzraw = expit(20.0 * (z_hi - z_raw))
+
+    s_pos = (z - _BINTR_Z0) / _BINTR_DZ
+    i_fl = np.clip(np.floor(s_pos).astype(np.int32), 0, 11)
+    f = s_pos - i_fl
+    f2 = f * f
+    f3 = f2 * f
+    w0 = 0.5 * (-f3 + 2.0 * f2 - f)
+    w1 = 0.5 * (3.0 * f3 - 5.0 * f2 + 2.0)
+    w2 = 0.5 * (-3.0 * f3 + 4.0 * f2 + f)
+    w3 = 0.5 * (f3 - f2)
+
+    k0 = np.maximum(i_fl - 1, 0)
+    k1 = i_fl
+    k2 = i_fl + 1
+    k3 = np.minimum(i_fl + 2, 12)
+    idx_asu = np.arange(n_asu, dtype=np.int32)
+
+    C_k = np.zeros((13, n_asu), dtype=np.float64)
+    for kr, wr in ((k0, w0), (k1, w1), (k2, w2), (k3, w3)):
+        np.add.at(C_k, (kr, idx_asu), wr)
+
+    act_k = [k for k in range(13) if np.any(C_k[k] != 0.0)]
+    F_elec = np.zeros(grid.stol2.shape, dtype=np.complex128)
+    for k in act_k:
+        dw_k = np.exp(-_BINTR_LEVELS[k] * grid.stol2)
+        cO_3d = grid.asu_to_full_3d(C_k[k] * gO_bar)
+        Fk = grid.f_water_0 * sp_fft.rfftn(grid.n_bulk * cO_3d, axes=(0, 1, 2), workers=fft_workers)
+        if gH_bar is not None:
+            cH_3d = grid.asu_to_full_3d(C_k[k] * gH_bar)
+            Fk = Fk + grid.f_H_0 * sp_fft.rfftn(grid.n_bulk * cH_3d, axes=(0, 1, 2), workers=fft_workers)
+        F_elec += dw_k * Fk
+    rho_3d = sp_fft.irfftn(F_elec, s=grid.shape, axes=(0, 1, 2), workers=fft_workers)
+
+    if not need_grad:
+        return rho_3d, B_tot, None
+
+    inv_dz = 1.0 / _BINTR_DZ
+    dw0 = 0.5 * inv_dz * (-3.0 * f2 + 4.0 * f - 1.0)
+    dw1 = 0.5 * inv_dz * (9.0 * f2 - 10.0 * f)
+    dw2 = 0.5 * inv_dz * (-9.0 * f2 + 8.0 * f + 1.0)
+    dw3 = 0.5 * inv_dz * (3.0 * f2 - 2.0 * f)
+    dC_dz = np.zeros((13, n_asu), dtype=np.float64)
+    for kr, dwr in ((k0, dw0), (k1, dw1), (k2, dw2), (k3, dw3)):
+        np.add.at(dC_dz, (kr, idx_asu), dwr)
+
+    def pullback_bintr(F_grho):
+        dL_dgO_bar = np.zeros(n_asu, dtype=np.float64)
+        dL_dgH_bar = np.zeros(n_asu, dtype=np.float64) if gH_bar is not None else None
+        dL_dz = np.zeros(n_asu, dtype=np.float64)
+        for k in act_k:
+            dw_k = np.exp(-_BINTR_LEVELS[k] * grid.stol2)
+            aO_3d = grid.n_bulk * sp_fft.irfftn(
+                (dw_k * grid.f_water_0) * F_grho, s=grid.shape, axes=(0, 1, 2), workers=fft_workers
+            )
+            aO_asu = grid.full_3d_to_asu_grad(aO_3d)
+            dL_dgO_bar += C_k[k] * aO_asu
+            term_z = gO_bar * aO_asu
+            if gH_bar is not None:
+                aH_3d = grid.n_bulk * sp_fft.irfftn(
+                    (dw_k * grid.f_H_0) * F_grho, s=grid.shape, axes=(0, 1, 2), workers=fft_workers
+                )
+                aH_asu = grid.full_3d_to_asu_grad(aH_3d)
+                dL_dgH_bar += C_k[k] * aH_asu
+                term_z = term_z + gH_bar * aH_asu
+            dL_dz += dC_dz[k] * term_z
+
+        dL_dBtot = dL_dz * dz_dzraw / B_tot
+        grad_B_map = float(np.sum(dL_dBtot)) if float(B_map) >= 0.65 else 0.0
+        grad_psi = pb_psi(dL_dBtot)
+        return dL_dgO_bar, dL_dgH_bar, grad_psi, grad_B_map
+
+    return rho_3d, B_tot, pullback_bintr
+
+
 def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
                        include_tet_oz=False, include_epol=False, charges=None,
-                       member_weights=None, return_extra=False, max_workers=8):
-    """Precompute per-member cubic B-spline tensors (and optional TetOZ / Epol features) on the ASU grid."""
+                       member_weights=None, return_extra=False, max_workers=8,
+                       include_cage=False, include_bintr=False):
+    """Precompute per-member cubic B-spline tensors (and optional TetOZ / Epol / Cage / Bintr features) on ASU."""
     M = len(members)
     if n_types is None:
         max_t = max((int(np.max(t)) for _, t in members if len(t) > 0), default=9)
@@ -1119,14 +1639,20 @@ def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
     n_asu = grid.n_asu
     n_feat = int(n_types) * N_KNOTS
     two_type = (int(n_types) == 2)
+    need_cp = bool(include_cage or include_bintr)
     Phi_O = np.zeros((M, n_asu, n_feat), dtype=np.float32)
     Phi_H = np.zeros((M, n_asu, len(ACCEPTOR_TYPES) * N_HKNOTS), dtype=np.float32) if include_hpol else None
     steric_H = np.ones((M, n_asu), dtype=np.float32) if include_hpol else None
     E_feats = np.zeros((M, n_asu, 3), dtype=np.float32) if include_epol else None
+    Cage_feats = np.zeros((M, n_asu, N_CAGE), dtype=np.float32) if include_cage else None
+    tpin_m = np.zeros((M, n_asu), dtype=np.float64) if include_bintr else None
+    pnear_m = np.zeros((M, n_asu), dtype=np.float64) if include_bintr else None
+    gcore_m = np.ones((M, n_asu), dtype=np.float64) if include_bintr else None
     sol_hb_m = np.zeros((M, n_asu), dtype=np.float64) if include_tet_oz else None
 
     pts = grid.asu_xyz
-    tree_grid = cKDTree(pts)
+    bk = get_backend()
+    tree_grid = cKDTree(pts) if bk == 'python' else None
     vox_vol = float(grid.cell.volume) / float(grid.nvox)
 
     def _work_m(m):
@@ -1142,46 +1668,63 @@ def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
         SX, Si = grid.sym_expand(xyz_use, cutoff_A=R_CUT, dedup_self=True)
         if len(SX) > 0:
             St = typ_use[Si]
-            nb = tree_grid.query_ball_point(SX, R_CUT)
-            lens = np.array([len(x) for x in nb], dtype=np.int32)
-            if lens.sum() > 0:
-                ai = np.repeat(np.arange(len(SX), dtype=np.int32), lens)
-                pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
-                d = np.linalg.norm(pts[pi] - SX[ai], axis=1)
-                ti = St[ai]
-
-                buf = np.zeros(n_asu * n_feat, dtype=np.float64)
-                for kk, bw in _bspline_weights(d, R_MIN, DR, N_KNOTS):
-                    valid = kk < N_KNOTS
-                    if np.any(valid):
-                        flat_col = ti[valid] * N_KNOTS + kk[valid]
-                        flat_idx = pi[valid].astype(np.int64) * n_feat + flat_col
-                        buf += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * n_feat)
-                Phi_O[m] = buf.reshape(n_asu, n_feat).astype(np.float32)
-
+            if bk != 'python':
+                po_m, ph_m, sh_m = accel_eval_pmf_tensors(grid, SX, St, int(n_types), bool(include_hpol), bk)
+                Phi_O[m] = po_m
                 if include_hpol:
-                    real_m = np.ones_like(ti, dtype=bool) if two_type else (ti < 10)
-                    if np.any(real_m):
-                        pr, dr, tr = pi[real_m], d[real_m], ti[real_m]
-                        is_h_atom = np.zeros_like(tr, dtype=bool) if two_type else ((tr == 4) | (tr == 5) | (tr == 8))
-                        r_clash = np.where(is_h_atom, 1.25, 1.55)
-                        close = dr < (r_clash + 0.80)
-                        if np.any(close):
-                            l_excl = -np.logaddexp(0.0, -(dr[close] - r_clash[close]) / 0.12)
-                            steric_H[m] = np.exp(np.bincount(pr[close], weights=l_excl, minlength=n_asu)).astype(np.float32)
+                    Phi_H[m] = ph_m
+                    steric_H[m] = sh_m
+            else:
+                nb = tree_grid.query_ball_point(SX, R_CUT)
+                lens = np.array([len(x) for x in nb], dtype=np.int32)
+                if lens.sum() > 0:
+                    ai = np.repeat(np.arange(len(SX), dtype=np.int32), lens)
+                    pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
+                    d = np.linalg.norm(pts[pi] - SX[ai], axis=1)
+                    ti = St[ai]
 
-                        acc_mask = ((tr == 0) if two_type else ((tr == 0) | (tr == 1) | (tr == 2))) & (dr < RH_CUT)
-                        if np.any(acc_mask):
-                            pi_a, d_a, ti_a = pr[acc_mask], dr[acc_mask], tr[acc_mask]
-                            nhf = len(ACCEPTOR_TYPES) * N_HKNOTS
-                            buf_h = np.zeros(n_asu * nhf, dtype=np.float64)
-                            for kk, bw in _bspline_weights(d_a, RH_MIN, DRH, N_HKNOTS):
-                                valid = kk < N_HKNOTS
-                                if np.any(valid):
-                                    flat_col = ti_a[valid] * N_HKNOTS + kk[valid]
-                                    flat_idx = pi_a[valid].astype(np.int64) * nhf + flat_col
-                                    buf_h += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * nhf)
-                            Phi_H[m] = buf_h.reshape(n_asu, nhf).astype(np.float32)
+                    buf = np.zeros(n_asu * n_feat, dtype=np.float64)
+                    for kk, bw in _bspline_weights(d, R_MIN, DR, N_KNOTS):
+                        valid = kk < N_KNOTS
+                        if np.any(valid):
+                            flat_col = ti[valid] * N_KNOTS + kk[valid]
+                            flat_idx = pi[valid].astype(np.int64) * n_feat + flat_col
+                            buf += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * n_feat)
+                    Phi_O[m] = buf.reshape(n_asu, n_feat).astype(np.float32)
+
+                    if include_hpol:
+                        real_m = np.ones_like(ti, dtype=bool) if two_type else (ti < 10)
+                        if np.any(real_m):
+                            pr, dr, tr = pi[real_m], d[real_m], ti[real_m]
+                            is_h_atom = np.zeros_like(tr, dtype=bool) if two_type else ((tr == 4) | (tr == 5) | (tr == 8))
+                            r_clash = np.where(is_h_atom, 1.25, 1.55)
+                            close = dr < (r_clash + 0.80)
+                            if np.any(close):
+                                l_excl = -np.logaddexp(0.0, -(dr[close] - r_clash[close]) / 0.12)
+                                steric_H[m] = np.exp(np.bincount(pr[close], weights=l_excl, minlength=n_asu)).astype(np.float32)
+
+                            acc_mask = ((tr == 0) if two_type else ((tr == 0) | (tr == 1) | (tr == 2))) & (dr < RH_CUT)
+                            if np.any(acc_mask):
+                                pi_a, d_a, ti_a = pr[acc_mask], dr[acc_mask], tr[acc_mask]
+                                nhf = len(ACCEPTOR_TYPES) * N_HKNOTS
+                                buf_h = np.zeros(n_asu * nhf, dtype=np.float64)
+                                for kk, bw in _bspline_weights(d_a, RH_MIN, DRH, N_HKNOTS):
+                                    valid = kk < N_HKNOTS
+                                    if np.any(valid):
+                                        flat_col = ti_a[valid] * N_HKNOTS + kk[valid]
+                                        flat_idx = pi_a[valid].astype(np.int64) * nhf + flat_col
+                                        buf_h += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * nhf)
+                                Phi_H[m] = buf_h.reshape(n_asu, nhf).astype(np.float32)
+
+        if need_cp:
+            add_cp = _compute_cage_and_pin_additive(grid, tree_grid, xyz_use, typ_use, two_type=two_type)
+            cf_m, tp_m, pn_m, gc_m = _cage_and_pin_from_additive(add_cp)
+            if include_cage:
+                Cage_feats[m] = cf_m.astype(np.float32)
+            if include_bintr:
+                tpin_m[m] = tp_m
+                pnear_m[m] = pn_m
+                gcore_m[m] = gc_m
 
         real_atoms = np.ones(len(typ), dtype=bool) if two_type else (typ < 10)
         xyz_r = xyz[real_atoms]
@@ -1192,15 +1735,18 @@ def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
             if np.any(pol_hv):
                 SP, _ = grid.sym_expand(xyz_r[pol_hv], cutoff_A=1.8, dedup_self=True)
                 if len(SP) > 0:
-                    nb_p = tree_grid.query_ball_point(SP, 1.5)
-                    lp = np.array([len(x) for x in nb_p], dtype=np.int32)
-                    if lp.sum() > 0:
-                        ap = np.repeat(np.arange(len(SP), dtype=np.int32), lp)
-                        pp = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_p if len(x)])
-                        dp = np.linalg.norm(pts[pp] - SP[ap], axis=1)
-                        sig_b = 0.40
-                        norm_vox = vox_vol / ((2.0 * math.pi * sig_b * sig_b) ** 1.5)
-                        sol_hb_m[m] = np.bincount(pp, weights=norm_vox * np.exp(-0.5 * (dp / sig_b) ** 2), minlength=n_asu)
+                    if bk != 'python':
+                        sol_hb_m[m] = accel_eval_sol_hb(grid, SP, vox_vol, bk)
+                    else:
+                        nb_p = tree_grid.query_ball_point(SP, 1.5)
+                        lp = np.array([len(x) for x in nb_p], dtype=np.int32)
+                        if lp.sum() > 0:
+                            ap = np.repeat(np.arange(len(SP), dtype=np.int32), lp)
+                            pp = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_p if len(x)])
+                            dp = np.linalg.norm(pts[pp] - SP[ap], axis=1)
+                            sig_b = 0.40
+                            norm_vox = vox_vol / ((2.0 * math.pi * sig_b * sig_b) ** 1.5)
+                            sol_hb_m[m] = np.bincount(pp, weights=norm_vox * np.exp(-0.5 * (dp / sig_b) ** 2), minlength=n_asu)
 
         if include_epol and len(xyz_r) > 0:
             if charges is not None and charges[m] is not None and len(charges[m]) >= len(typ):
@@ -1212,29 +1758,45 @@ def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
             ex, ey, ez, es, lg = _compute_epol_additive_terms(grid, tree_grid, xyz_r, typ_r, q_r)
             E_feats[m] = _epol_features_from_additive(ex, ey, ez, es, lg).astype(np.float32)
 
-    if M == 1 or max_workers <= 1:
+    if bk != 'python' or M == 1 or max_workers <= 1:
         for m in range(M):
             _work_m(m)
     else:
         with ThreadPoolExecutor(max_workers=min(int(max_workers), M)) as ex_pool:
             list(ex_pool.map(_work_m, range(M)))
 
-    if not return_extra and not include_tet_oz and not include_epol:
+    if not return_extra and not include_tet_oz and not include_epol and not need_cp:
         return Phi_O, Phi_H, steric_H
 
     mw = np.asarray(member_weights if member_weights is not None else np.full(M, 1.0 / max(M, 1)), dtype=np.float64)
     mw = mw / mw.sum()
     F_hbsol = np.fft.rfftn(grid.asu_to_full_3d(mw @ sol_hb_m), axes=(0, 1, 2)) if include_tet_oz else None
-    extra = {'F_hbsol': F_hbsol, 'E_feats': E_feats}
-    return (Phi_O, Phi_H, steric_H, extra) if (return_extra or include_tet_oz or include_epol) else (Phi_O, Phi_H, steric_H)
+    T_pin_asu, P_near_asu = (
+        _reduce_pin_and_near_asu(tpin_m, pnear_m, gcore_m, mw) if include_bintr else (None, None)
+    )
+    extra = {
+        'F_hbsol': F_hbsol,
+        'E_feats': E_feats,
+        'Cage_feats': Cage_feats,
+        'T_pin_asu': T_pin_asu,
+        'P_near_asu': P_near_asu,
+    }
+    return Phi_O, Phi_H, steric_H, extra
 
 
-def _partition_common_and_diff_members(members, charges=None):
-    """Split `members = [(xyz, typ), ...]` into `(com_xyz, com_typ, com_q), diff_list` for ~10x M > 1 speedup."""
+def _partition_common_and_diff_members(members, charges=None, dirs=None):
+    """Split `members = [(xyz, typ), ...]` into `(com_xyz, com_typ, com_q[, com_dir]), diff_list` for ~10x M > 1 speedup."""
     M = len(members)
     has_q = charges is not None
+    has_d = dirs is not None
     if M <= 1:
         q_list = [np.asarray(charges[0], dtype=np.float64)] if has_q else [None]
+        if has_d:
+            d_list = [np.asarray(dirs[0], dtype=np.float64)]
+            return (
+                np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.int32),
+                np.zeros(0, dtype=np.float64), np.zeros((0, 3), dtype=np.float64),
+            ), [(members[m][0], members[m][1], q_list[m], d_list[m]) for m in range(M)]
         return (np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)), [
             (members[m][0], members[m][1], q_list[m]) for m in range(M)
         ]
@@ -1243,25 +1805,46 @@ def _partition_common_and_diff_members(members, charges=None):
     common_counts = None
     for m, (xyz, typ) in enumerate(members):
         q = np.rint(xyz * 10000.0).astype(np.int64)
-        if has_q and charges[m] is not None:
-            qq = np.rint(np.asarray(charges[m], dtype=np.float64) * 10000.0).astype(np.int64)
-            ks = [(int(q[i, 0]), int(q[i, 1]), int(q[i, 2]), int(typ[i]), int(qq[i])) for i in range(len(typ))]
-        else:
-            ks = [(int(q[i, 0]), int(q[i, 1]), int(q[i, 2]), int(typ[i]), 0) for i in range(len(typ))]
+        qq = (
+            np.rint(np.asarray(charges[m], dtype=np.float64) * 10000.0).astype(np.int64)
+            if (has_q and charges[m] is not None) else None
+        )
+        dd = (
+            np.rint(np.asarray(dirs[m], dtype=np.float64) * 1000.0).astype(np.int64)
+            if (has_d and dirs[m] is not None) else None
+        )
+        ks = []
+        for i in range(len(typ)):
+            qi = int(qq[i]) if qq is not None else 0
+            di = (int(dd[i, 0]), int(dd[i, 1]), int(dd[i, 2])) if dd is not None else (0, 0, 0)
+            ks.append((int(q[i, 0]), int(q[i, 1]), int(q[i, 2]), int(typ[i]), qi, di))
         key_lists.append(ks)
         cnt = Counter(ks)
         common_counts = cnt if common_counts is None else (common_counts & cnt)
 
     if not common_counts:
+        if has_d:
+            return (
+                np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.int32),
+                np.zeros(0, dtype=np.float64), np.zeros((0, 3), dtype=np.float64),
+            ), [
+                (
+                    members[m][0], members[m][1],
+                    (np.asarray(charges[m], dtype=np.float64) if has_q and charges[m] is not None else None),
+                    np.asarray(dirs[m], dtype=np.float64),
+                )
+                for m in range(M)
+            ]
         return (np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64)), [
             (members[m][0], members[m][1], (np.asarray(charges[m], dtype=np.float64) if has_q and charges[m] is not None else None))
             for m in range(M)
         ]
 
     rem0 = Counter(common_counts)
-    com_xyz, com_typ, com_q = [], [], []
+    com_xyz, com_typ, com_q, com_dir = [], [], [], []
     xyz0, typ0 = members[0]
     q0 = np.asarray(charges[0], dtype=np.float64) if (has_q and charges[0] is not None) else None
+    d0 = np.asarray(dirs[0], dtype=np.float64) if (has_d and dirs[0] is not None) else None
     for i, k in enumerate(key_lists[0]):
         if rem0[k] > 0:
             rem0[k] -= 1
@@ -1269,10 +1852,13 @@ def _partition_common_and_diff_members(members, charges=None):
             com_typ.append(typ0[i])
             if q0 is not None:
                 com_q.append(q0[i])
+            if d0 is not None:
+                com_dir.append(d0[i])
 
     diff_members = []
     for m, ((xyz, typ), ks) in enumerate(zip(members, key_lists)):
         qm = np.asarray(charges[m], dtype=np.float64) if (has_q and charges[m] is not None) else None
+        dm = np.asarray(dirs[m], dtype=np.float64) if (has_d and dirs[m] is not None) else None
         rem = Counter(common_counts)
         d_idx = []
         for i, k in enumerate(ks):
@@ -1282,11 +1868,30 @@ def _partition_common_and_diff_members(members, charges=None):
                 d_idx.append(i)
         if d_idx:
             idx_arr = np.asarray(d_idx, dtype=np.int32)
-            diff_members.append((xyz[idx_arr], typ[idx_arr], (qm[idx_arr] if qm is not None else None)))
+            if has_d:
+                diff_members.append((xyz[idx_arr], typ[idx_arr], (qm[idx_arr] if qm is not None else None), dm[idx_arr]))
+            else:
+                diff_members.append((xyz[idx_arr], typ[idx_arr], (qm[idx_arr] if qm is not None else None)))
         else:
-            diff_members.append((np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.int32),
-                                 (np.zeros(0, dtype=np.float64) if qm is not None else None)))
+            if has_d:
+                diff_members.append((
+                    np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.int32),
+                    (np.zeros(0, dtype=np.float64) if qm is not None else None),
+                    np.zeros((0, 3), dtype=np.float64),
+                ))
+            else:
+                diff_members.append((
+                    np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=np.int32),
+                    (np.zeros(0, dtype=np.float64) if qm is not None else None),
+                ))
 
+    if has_d:
+        return (
+            np.asarray(com_xyz, dtype=np.float64),
+            np.asarray(com_typ, dtype=np.int32),
+            np.asarray(com_q, dtype=np.float64) if com_q else np.zeros(0, dtype=np.float64),
+            np.asarray(com_dir, dtype=np.float64) if com_dir else np.zeros((0, 3), dtype=np.float64),
+        ), diff_members
     return (
         np.asarray(com_xyz, dtype=np.float64),
         np.asarray(com_typ, dtype=np.int32),
@@ -1298,7 +1903,8 @@ class DatasetBundle:
     """Holds one MD dataset's ASU target, pre-flattened float64 BLAS feature matrices, and rendering kernel."""
 
     def __init__(self, name, grid: ASUGrid, rho_full, B_map, Phi_O, Phi_H=None, steric_H=None,
-                 mask_asu=None, member_weights=None, F_hbsol=None, E_feats=None):
+                 mask_asu=None, member_weights=None, F_hbsol=None, E_feats=None,
+                 Cage_feats=None, T_pin_asu=None, P_near_asu=None):
         self.name = name
         self.grid = grid
         self.B_map = float(B_map)
@@ -1317,6 +1923,10 @@ class DatasetBundle:
         self.F_hbsol = F_hbsol
         self.E_feats_2d = (np.ascontiguousarray(E_feats, dtype=np.float64).reshape(self.M * grid.n_asu, 3)
                            if E_feats is not None else None)
+        self.Cage_feats_2d = (np.ascontiguousarray(Cage_feats, dtype=np.float64).reshape(self.M * grid.n_asu, N_CAGE)
+                              if Cage_feats is not None else None)
+        self.T_pin_asu = np.ascontiguousarray(T_pin_asu, dtype=np.float64) if T_pin_asu is not None else None
+        self.P_near_asu = np.ascontiguousarray(P_near_asu, dtype=np.float64) if P_near_asu is not None else None
         self.g_full = (rho_full / RHO_BULK).astype(np.float64) if rho_full is not None else None
         self.g_asu = grid.full_3d_to_asu_mean(self.g_full) if self.g_full is not None else None
         self.weights_asu = grid.orbit_mult.copy()
@@ -1330,7 +1940,8 @@ class WaterFieldSpec:
 
     def __init__(self, n_types=None, use_langmuir=True, use_oz=True, use_hpol=True, use_blur=True,
                  fit_box_scale=False, n_datasets=1, use_lp=None, use_tet_oz=None, n_oz_steps=None,
-                 use_epol=False, use_pauli_cap=None, zero_bulk_offset=None):
+                 use_epol=False, use_pauli_cap=None, zero_bulk_offset=None,
+                 use_cage=False, use_cond_oz=False, oz_phys_bounds=False, use_bintr=False):
         is_default_v2 = (n_types is None)
         if is_default_v2:
             self.use_lp = True if use_lp is None else bool(use_lp)
@@ -1360,6 +1971,10 @@ class WaterFieldSpec:
         self.zero_bulk_offset = is_default_v2 if zero_bulk_offset is None else bool(zero_bulk_offset)
         self.use_hpol = bool(use_hpol)
         self.use_blur = bool(use_blur)
+        self.use_cage = bool(use_cage)
+        self.use_cond_oz = bool(use_cond_oz)
+        self.oz_phys_bounds = bool(oz_phys_bounds)
+        self.use_bintr = bool(use_bintr) and self.use_blur
         self.fit_box_scale = bool(fit_box_scale)
         self.n_datasets = int(n_datasets)
 
@@ -1369,9 +1984,12 @@ class WaterFieldSpec:
         self.n_tet = 4 if self.use_tet_oz else 0
         self.n_epol = 3 if self.use_epol else 0
         self.n_hpol = (len(ACCEPTOR_TYPES) * N_HKNOTS) if self.use_hpol else 0
+        self.n_cage = N_CAGE if self.use_cage else 0
+        self.n_bintr = N_BINTR if self.use_bintr else 0
         self.n_scale = self.n_datasets if self.fit_box_scale else 0
         self.n_params = (
-            self.n_pmf + self.n_alpha + self.n_oz + self.n_tet + self.n_epol + self.n_hpol + self.n_scale
+            self.n_pmf + self.n_alpha + self.n_oz + self.n_tet + self.n_epol
+            + self.n_hpol + self.n_cage + self.n_bintr + self.n_scale
         )
 
     def init_params(self):
@@ -1388,23 +2006,37 @@ class WaterFieldSpec:
             else:
                 r0 = 3.05
             w_pmf[t] = 4.0 * expit((r0 - knots) / 0.22)
-        # LP virtual sites (types 10..12) initialize to 0.0 (exact neutral superset of 10-type PMF)
         parts = [w_pmf.ravel()]
         if self.use_langmuir:
             parts.append(np.array([-4.5 if (self.use_tet_oz or self.use_pauli_cap) else -3.0]))
         if self.use_oz:
-            parts.append(np.zeros(self.n_oz))
+            if self.oz_phys_bounds and self.n_oz >= 3:
+                oz0 = np.zeros(self.n_oz, dtype=np.float64)
+                oz0[0] = 0.25
+                oz0[1] = 1.50
+                oz0[2] = -0.45
+                parts.append(oz0)
+            else:
+                parts.append(np.zeros(self.n_oz))
         if self.use_tet_oz:
-            parts.append(np.array([0.05, -0.05, 0.0, 0.50], dtype=np.float64))
+            if self.oz_phys_bounds:
+                parts.append(np.array([0.25, -0.55, -0.20, 0.50], dtype=np.float64))
+            else:
+                parts.append(np.array([0.05, -0.05, 0.0, 0.50], dtype=np.float64))
         if self.use_epol:
             parts.append(np.zeros(3, dtype=np.float64))
         if self.use_hpol:
             parts.append(np.zeros(self.n_hpol))
+        if self.use_cage:
+            parts.append(np.array([-0.25, -0.25, -0.35, -0.45, -0.45, -0.35], dtype=np.float64))
+        if self.use_bintr:
+            parts.append(np.array([-1.10, -0.10, -0.20], dtype=np.float64))
         if self.fit_box_scale:
             parts.append(np.zeros(self.n_datasets))
         return np.concatenate(parts)
 
-    def unpack_all(self, theta):
+    def unpack_ext(self, theta):
+        """Full 9-tuple unpack `(w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, w_cage, psi_bintr, log_k)`."""
         idx = 0
         w_pmf = theta[idx:idx + self.n_pmf]; idx += self.n_pmf
         logit_alpha = float(theta[idx]) if self.use_langmuir else None; idx += self.n_alpha
@@ -1412,7 +2044,13 @@ class WaterFieldSpec:
         w_tet = theta[idx:idx + self.n_tet] if self.use_tet_oz else None; idx += self.n_tet
         w_epol = theta[idx:idx + self.n_epol] if self.use_epol else None; idx += self.n_epol
         w_hpol = theta[idx:idx + self.n_hpol] if self.use_hpol else None; idx += self.n_hpol
+        w_cage = theta[idx:idx + self.n_cage] if self.use_cage else None; idx += self.n_cage
+        psi_bintr = theta[idx:idx + self.n_bintr] if self.use_bintr else None; idx += self.n_bintr
         log_k = theta[idx:idx + self.n_scale] if self.fit_box_scale else None
+        return w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, w_cage, psi_bintr, log_k
+
+    def unpack_all(self, theta):
+        w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, _, _, log_k = self.unpack_ext(theta)
         return w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, log_k
 
     def unpack(self, theta):
@@ -1435,12 +2073,34 @@ def _dg_dU_and_dz0(g_arr, U_arr, use_langmuir: bool, alpha: float):
     return np.where(in_r, -g_arr, 0.0), None
 
 
+def _repulsive_open_indicator(U_arr):
+    """C^1 repulsive-only barrier energy psi(U) >= 0 (0 for U <= 0) and s_open in (0, _COND_SIG_REF] (`G11`)."""
+    u_pos = np.maximum(np.asarray(U_arr, dtype=np.float64), 0.0)
+    u2 = u_pos * u_pos
+    psi_rep = u2 / np.sqrt(u2 + 1.0)
+    return expit((_COND_C0 - psi_rep) / _COND_W0)
+
+
 def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, logit_alpha,
                               v_oz, w_tet, F_hbsol, need_grad: bool = False, fft_workers: int = 1):
     """Shared multi-step OZ + tetrahedral 3-body closure + zero-bulk-offset + Rosenfeld 0D cavity cap."""
+    bk = get_backend()
+    if bk != 'python':
+        return accel_oz_pauli_forward(
+            spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hbsol, need_grad, fft_workers, bk
+        )
     n_asu = grid.n_asu
     alpha = float(expit(logit_alpha)) if spec.use_langmuir else 0.0
     z0 = float(logit_alpha) if spec.use_langmuir else 0.0
+
+    use_cond = bool(getattr(spec, 'use_cond_oz', False))
+    if use_cond:
+        s_open = _repulsive_open_indicator(U_sol)
+        f_open = (mw @ s_open) / _COND_SIG_REF
+        f_eff = 0.15 + 0.85 * f_open
+    else:
+        s_open = None
+        f_eff = None
 
     g0_m = _activate_g_from_U(U_sol, spec.use_langmuir, z0, alpha)
     g_cur_bar = mw @ g0_m
@@ -1476,7 +2136,10 @@ def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, lo
         g_m_cur = g0_m
         for _s in range(K_steps):
             g_in_bar = g_cur_bar
-            xi_asu = softplus(g_in_bar - 1.0, beta=4.0)
+            if use_cond:
+                xi_asu = f_eff * softplus((g_in_bar / f_eff) - 1.0, beta=4.0)
+            else:
+                xi_asu = softplus(g_in_bar - 1.0, beta=4.0)
             xi_3d = grid.asu_to_full_3d(xi_asu)
             F_xi = sp_fft.rfftn(xi_3d, axes=(0, 1, 2), workers=fft_workers)
 
@@ -1534,8 +2197,9 @@ def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, lo
     if spec.use_pauli_cap:
         K_cav, K_cav_conj, n_cav_bulk = grid.get_cavity_kernel()
         vox_mol = (float(grid.cell.volume) / float(grid.nvox)) * float(grid.n_bulk)
+        g_cav_in = (g_raw_bar / f_eff) if use_cond else g_raw_bar
         n_cav_3d = sp_fft.irfftn(
-            K_cav * sp_fft.rfftn(vox_mol * grid.asu_to_full_3d(g_raw_bar), axes=(0, 1, 2), workers=fft_workers),
+            K_cav * sp_fft.rfftn(vox_mol * grid.asu_to_full_3d(g_cav_in), axes=(0, 1, 2), workers=fft_workers),
             s=grid.shape, axes=(0, 1, 2), workers=fft_workers,
         )
         n_cav_asu = grid.full_3d_to_asu_mean(n_cav_3d)
@@ -1550,14 +2214,157 @@ def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, lo
         gO_m = g_raw_m
         gO_bar = g_raw_bar
 
-    tape = (g0_m, alpha, step_tape, cav_cache, F_hbsol) if need_grad else None
+    cond_cache = (s_open, f_eff, g_raw_bar) if (need_grad and use_cond) else None
+    tape = (g0_m, alpha, step_tape, cav_cache, F_hbsol, cond_cache) if need_grad else None
     return gO_m, gO_bar, tape
+
+
+def _pullback_oz_and_pauli_to_Usol(spec: WaterFieldSpec, grid: ASUGrid, mw: np.ndarray,
+                                   U_sol: np.ndarray, v_oz, w_tet, tape, dL_dgO_m: np.ndarray, w_fft: int = 1):
+    """Exact reverse-mode pullback of `_run_oz_and_pauli_forward` returning `(dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet)`."""
+    bk = get_backend()
+    if bk != 'python':
+        return accel_oz_pauli_backward(spec, grid, mw, U_sol, v_oz, w_tet, tape, dL_dgO_m, w_fft, bk)
+    if len(tape) == 6:
+        g0_m, alpha, step_tape, cav_cache, F_hbs, cond_cache = tape
+    else:
+        g0_m, alpha, step_tape, cav_cache, F_hbs = tape
+        cond_cache = None
+    use_cond = (cond_cache is not None)
+    if use_cond:
+        s_open, f_eff, g_raw_bar_c = cond_cache
+        dL_df_eff = np.zeros(grid.n_asu, dtype=np.float64)
+    else:
+        s_open = f_eff = g_raw_bar_c = dL_df_eff = None
+
+    n_asu = grid.n_asu
+    dL_dg_cur = np.asarray(dL_dgO_m, dtype=np.float64)
+    if spec.use_pauli_cap and cav_cache is not None:
+        g_raw_m, n_cav_asu, inv_D, K_cav_conj, vox_mol_c = cav_cache
+        dL_dgraw_m = dL_dg_cur * inv_D[None, :]
+        dL_dDcav = -np.sum(dL_dg_cur * g_raw_m, axis=0) * (inv_D * inv_D)
+        dL_dncav_asu = dL_dDcav * expit(BETA_CAV * (n_cav_asu - N_CAV_MAX))
+        dL_dncav_3d = grid.asu_to_full_3d(dL_dncav_asu / grid.orbit_mult)
+        dL_dgraw_3d = vox_mol_c * sp_fft.irfftn(
+            K_cav_conj * sp_fft.rfftn(dL_dncav_3d, axes=(0, 1, 2), workers=w_fft),
+            s=grid.shape, axes=(0, 1, 2), workers=w_fft,
+        )
+        dL_dgcav_bar = grid.full_3d_to_asu_grad(dL_dgraw_3d)
+        if use_cond:
+            dL_dgraw_bar = dL_dgcav_bar / f_eff
+            dL_df_eff += -dL_dgcav_bar * (g_raw_bar_c / (f_eff * f_eff))
+        else:
+            dL_dgraw_bar = dL_dgcav_bar
+        dL_dg_cur = dL_dgraw_m + np.outer(mw, dL_dgraw_bar)
+
+    dL_dUsol = np.zeros_like(U_sol, dtype=np.float64)
+    grad_logit_alpha = 0.0
+    grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
+    grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
+
+    if spec.use_oz:
+        K_steps = len(step_tape)
+        eta = 1.0 if K_steps == 1 else OZ_DAMP
+        vox_mol = (float(grid.cell.volume) / float(grid.nvox)) * float(grid.n_bulk)
+        xi_bulk = math.log(2.0) / 4.0
+        W_hat = np.tensordot(v_oz, grid.oz_kernels[:spec.n_oz], axes=(0, 0))
+
+        if spec.use_tet_oz:
+            w_frust, w_tcoop, w_nc, raw_bsol = [float(x) for x in w_tet]
+            dsig_bsol = float(expit(raw_bsol))
+            tk = grid.get_tet_kernels()
+            rho_sol_3d = (
+                sp_fft.irfftn(F_hbs, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+                if F_hbs is not None else None
+            )
+        else:
+            w_frust = w_tcoop = w_nc = dsig_bsol = 0.0
+            tk = None
+            rho_sol_3d = None
+
+        dL_ddU_cum_next = np.zeros(n_asu, dtype=np.float64)
+        for s in range(K_steps - 1, -1, -1):
+            g_in_bar, psi_xi_3d, tet_cache, U_tot_s, g_m_s = step_tape[s]
+            dg_dU, dg_dz = _dg_dU_and_dz0(g_m_s, U_tot_s, spec.use_langmuir, alpha)
+            dL_dUtot_s = dL_dg_cur * dg_dU
+            if spec.use_langmuir:
+                grad_logit_alpha += float(np.sum(dL_dg_cur * dg_dz))
+            dL_dUsol += dL_dUtot_s
+
+            dL_ddU_cum_s = dL_ddU_cum_next + np.sum(dL_dUtot_s, axis=0)
+            dL_ddU_step_asu = eta * dL_ddU_cum_s
+            dL_ddU_cum_prev = (1.0 - eta) * dL_ddU_cum_s
+
+            G3 = grid.asu_to_full_3d(dL_ddU_step_asu / grid.orbit_mult)
+            sum_G3 = float(np.sum(G3)) if spec.zero_bulk_offset else 0.0
+
+            for q in range(spec.n_oz):
+                grad_voz[q] += float(np.sum(G3 * psi_xi_3d[q]))
+                if spec.zero_bulk_offset:
+                    grad_voz[q] -= sum_G3 * xi_bulk * float(grid.oz_dc[q])
+
+            F_G3 = sp_fft.rfftn(G3, axes=(0, 1, 2), workers=w_fft)
+            dL_dxi_3d = sp_fft.irfftn(W_hat * F_G3, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+
+            if spec.use_tet_oz:
+                Nc, J1, Q2, den_f, A_frust, den_c, sat_nc, exp_af, T_coop = tet_cache
+                grad_wtet[0] += float(np.sum(G3 * A_frust)) - (sum_G3 * tk.A_frust_0 if spec.zero_bulk_offset else 0.0)
+                grad_wtet[1] += float(np.sum(G3 * T_coop)) - (sum_G3 * tk.T_coop_0 if spec.zero_bulk_offset else 0.0)
+                grad_wtet[2] += float(np.sum(G3 * sat_nc)) - (sum_G3 * tk.sat_nc_0 if spec.zero_bulk_offset else 0.0)
+
+                dG_dA = G3 * (w_frust - 2.0 * w_tcoop * T_coop)
+                dG_dsat = G3 * (w_tcoop * exp_af + w_nc)
+                inv_denf = 1.0 / den_f
+                dG_dnum = dG_dA * inv_denf
+                dsat_dNc = (2.0 * Nc) / (den_c * den_c)
+                dG_dNc = dG_dsat * dsat_dNc - dG_dA * (2.0 * Nc * A_frust * inv_denf)
+
+                F_adj_hb = tk.K0_conj * sp_fft.rfftn(dG_dNc, axes=(0, 1, 2), workers=w_fft)
+                dG_dJ1 = (4.0 / 3.0) * dG_dnum[None, ...] * J1
+                F_adj_hb = F_adj_hb + np.sum(
+                    tk.K1_conj * sp_fft.rfftn(dG_dJ1, axes=(1, 2, 3), workers=w_fft), axis=0
+                )
+                dG_dQ2 = 2.0 * dG_dnum[None, ...] * Q2
+                F_adj_hb = F_adj_hb + np.sum(
+                    tk.K2_conj * sp_fft.rfftn(dG_dQ2, axes=(1, 2, 3), workers=w_fft), axis=0
+                )
+
+                dL_drho_hb_3d = sp_fft.irfftn(F_adj_hb, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+                dL_dxi_3d = dL_dxi_3d + vox_mol * dL_drho_hb_3d
+                if rho_sol_3d is not None:
+                    grad_wtet[3] += dsig_bsol * float(np.sum(dL_drho_hb_3d * rho_sol_3d))
+
+            dL_dxi_asu = grid.full_3d_to_asu_grad(dL_dxi_3d)
+            if use_cond:
+                g_cond_s = g_in_bar / f_eff
+                sig4 = expit(4.0 * (g_cond_s - 1.0))
+                sp_s = softplus(g_cond_s - 1.0, beta=4.0)
+                dL_dg_in_bar = dL_dxi_asu * sig4
+                dL_df_eff += dL_dxi_asu * (sp_s - sig4 * g_cond_s)
+            else:
+                dL_dg_in_bar = dL_dxi_asu * expit(4.0 * (g_in_bar - 1.0))
+            dL_dg_cur = np.outer(mw, dL_dg_in_bar)
+            dL_ddU_cum_next = dL_ddU_cum_prev
+
+    dg0_dU, dg0_dz = _dg_dU_and_dz0(g0_m, U_sol, spec.use_langmuir, alpha)
+    dL_dUsol += dL_dg_cur * dg0_dU
+    if spec.use_langmuir:
+        grad_logit_alpha += float(np.sum(dL_dg_cur * dg0_dz))
+
+    if use_cond:
+        u_pos = np.maximum(U_sol, 0.0)
+        u2 = u_pos * u_pos
+        dpsi_dU = u_pos * (u2 + 2.0) / ((u2 + 1.0) * np.sqrt(u2 + 1.0))
+        gamma_f = 0.85 / (_COND_SIG_REF * _COND_W0)
+        dL_dUsol += (-gamma_f * dL_df_eff)[None, :] * (mw[:, None] * s_open * (1.0 - s_open) * dpsi_dU)
+
+    return dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet
 
 
 def compute_pmf_density_with_pullback(spec: WaterFieldSpec, ds, theta, ds_index=0,
                                       need_grad=True, use_f32_blas=True):
     """Evaluate per-conformer `(gO_m, gH_m, scale_k)` and exact reverse-mode pullback to `theta`."""
-    w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, log_k = spec.unpack_all(theta)
+    w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, w_cage, _, log_k = spec.unpack_ext(theta)
     grid = ds.grid
     M = ds.M
     n_asu = grid.n_asu
@@ -1578,6 +2385,18 @@ def compute_pmf_density_with_pullback(spec: WaterFieldSpec, ds, theta, ds_index=
     E2d = getattr(ds, 'E_feats_2d', None)
     if spec.use_epol and E2d is not None and w_epol is not None:
         U_sol = U_sol + (E2d @ w_epol).reshape(M, n_asu)
+
+    C2d = getattr(ds, 'Cage_feats_2d', None)
+    if spec.use_cage and w_cage is not None:
+        if C2d is not None:
+            U_sol = U_sol + (C2d @ w_cage).reshape(M, n_asu)
+        else:
+            warnings.warn(
+                "WaterFieldSpec.use_cage=True evaluated without Cage_feats_2d on DatasetBundle; "
+                "pass include_cage=True to build_asu_features / fast_build_asu_and_mobility.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     F_hbsol = getattr(ds, 'F_hbsol', None)
     gO_m, _, tape = _run_oz_and_pauli_forward(
@@ -1606,8 +2425,6 @@ def compute_pmf_density_with_pullback(spec: WaterFieldSpec, ds, theta, ds_index=
     if not need_grad:
         return gO_m, gH_m, scale_k, None
 
-    g0_m, alpha, step_tape, cav_cache, F_hbs = tape
-
     def pullback_theta(dL_dgO_m, dL_dgH_m=None, dL_dlogk=0.0):
         grad_theta = np.zeros_like(theta)
         if spec.fit_box_scale:
@@ -1626,109 +2443,9 @@ def compute_pmf_density_with_pullback(spec: WaterFieldSpec, ds, theta, ds_index=
                     acc_h += dL_draw[m] @ ds.Phi_H_f32[m].astype(np.float64)
                 grad_theta[i0:i0 + spec.n_hpol] = acc_h
 
-        # 1. Backprop through Rosenfeld 0D cavity cap if enabled
-        dL_dg_cur = np.asarray(dL_dgO_m, dtype=np.float64)
-        if spec.use_pauli_cap and cav_cache is not None:
-            g_raw_m, n_cav_asu, inv_D, K_cav_conj, vox_mol_c = cav_cache
-            dL_dgraw_m = dL_dg_cur * inv_D[None, :]
-            dL_dDcav = -np.sum(dL_dg_cur * g_raw_m, axis=0) * (inv_D * inv_D)
-            dL_dncav_asu = dL_dDcav * expit(BETA_CAV * (n_cav_asu - N_CAV_MAX))
-            dL_dncav_3d = grid.asu_to_full_3d(dL_dncav_asu / grid.orbit_mult)
-            dL_dgraw_3d = vox_mol_c * sp_fft.irfftn(
-                K_cav_conj * sp_fft.rfftn(dL_dncav_3d, axes=(0, 1, 2), workers=w_fft),
-                s=grid.shape, axes=(0, 1, 2), workers=w_fft,
-            )
-            dL_dgraw_bar = grid.full_3d_to_asu_grad(dL_dgraw_3d)
-            dL_dg_cur = dL_dgraw_m + np.outer(mw, dL_dgraw_bar)
-
-        # 2. Backprop through K_steps of OZ + TetOZ + zero_bulk_offset
-        dL_dUsol = np.zeros((M, n_asu), dtype=np.float64)
-        grad_logit_alpha = 0.0
-        grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
-        grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
-
-        if spec.use_oz:
-            K_steps = len(step_tape)
-            eta = 1.0 if K_steps == 1 else OZ_DAMP
-            vox_mol = (float(grid.cell.volume) / float(grid.nvox)) * float(grid.n_bulk)
-            xi_bulk = math.log(2.0) / 4.0
-            W_hat = np.tensordot(v_oz, grid.oz_kernels[:spec.n_oz], axes=(0, 0))
-
-            if spec.use_tet_oz:
-                w_frust, w_tcoop, w_nc, raw_bsol = [float(x) for x in w_tet]
-                dsig_bsol = float(expit(raw_bsol))
-                tk = grid.get_tet_kernels()
-                rho_sol_3d = (
-                    sp_fft.irfftn(F_hbs, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-                    if F_hbs is not None else None
-                )
-            else:
-                w_frust = w_tcoop = w_nc = dsig_bsol = 0.0
-                tk = None
-                rho_sol_3d = None
-
-            dL_ddU_cum_next = np.zeros(n_asu, dtype=np.float64)
-            for s in range(K_steps - 1, -1, -1):
-                g_in_bar, psi_xi_3d, tet_cache, U_tot_s, g_m_s = step_tape[s]
-                dg_dU, dg_dz = _dg_dU_and_dz0(g_m_s, U_tot_s, spec.use_langmuir, alpha)
-                dL_dUtot_s = dL_dg_cur * dg_dU
-                if spec.use_langmuir:
-                    grad_logit_alpha += float(np.sum(dL_dg_cur * dg_dz))
-                dL_dUsol += dL_dUtot_s
-
-                dL_ddU_cum_s = dL_ddU_cum_next + np.sum(dL_dUtot_s, axis=0)
-                dL_ddU_step_asu = eta * dL_ddU_cum_s
-                dL_ddU_cum_prev = (1.0 - eta) * dL_ddU_cum_s
-
-                G3 = grid.asu_to_full_3d(dL_ddU_step_asu / grid.orbit_mult)
-                sum_G3 = float(np.sum(G3)) if spec.zero_bulk_offset else 0.0
-
-                for q in range(spec.n_oz):
-                    grad_voz[q] += float(np.sum(G3 * psi_xi_3d[q]))
-                    if spec.zero_bulk_offset:
-                        grad_voz[q] -= sum_G3 * xi_bulk * float(grid.oz_dc[q])
-
-                F_G3 = sp_fft.rfftn(G3, axes=(0, 1, 2), workers=w_fft)
-                dL_dxi_3d = sp_fft.irfftn(W_hat * F_G3, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-
-                if spec.use_tet_oz:
-                    Nc, J1, Q2, den_f, A_frust, den_c, sat_nc, exp_af, T_coop = tet_cache
-                    grad_wtet[0] += float(np.sum(G3 * A_frust)) - (sum_G3 * tk.A_frust_0 if spec.zero_bulk_offset else 0.0)
-                    grad_wtet[1] += float(np.sum(G3 * T_coop)) - (sum_G3 * tk.T_coop_0 if spec.zero_bulk_offset else 0.0)
-                    grad_wtet[2] += float(np.sum(G3 * sat_nc)) - (sum_G3 * tk.sat_nc_0 if spec.zero_bulk_offset else 0.0)
-
-                    dG_dA = G3 * (w_frust - 2.0 * w_tcoop * T_coop)
-                    dG_dsat = G3 * (w_tcoop * exp_af + w_nc)
-                    inv_denf = 1.0 / den_f
-                    dG_dnum = dG_dA * inv_denf
-                    dsat_dNc = (2.0 * Nc) / (den_c * den_c)
-                    dG_dNc = dG_dsat * dsat_dNc - dG_dA * (2.0 * Nc * A_frust * inv_denf)
-
-                    F_adj_hb = tk.K0_conj * sp_fft.rfftn(dG_dNc, axes=(0, 1, 2), workers=w_fft)
-                    dG_dJ1 = (4.0 / 3.0) * dG_dnum[None, ...] * J1
-                    F_adj_hb = F_adj_hb + np.sum(
-                        tk.K1_conj * sp_fft.rfftn(dG_dJ1, axes=(1, 2, 3), workers=w_fft), axis=0
-                    )
-                    dG_dQ2 = 2.0 * dG_dnum[None, ...] * Q2
-                    F_adj_hb = F_adj_hb + np.sum(
-                        tk.K2_conj * sp_fft.rfftn(dG_dQ2, axes=(1, 2, 3), workers=w_fft), axis=0
-                    )
-
-                    dL_drho_hb_3d = sp_fft.irfftn(F_adj_hb, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-                    dL_dxi_3d = dL_dxi_3d + vox_mol * dL_drho_hb_3d
-                    if rho_sol_3d is not None:
-                        grad_wtet[3] += dsig_bsol * float(np.sum(dL_drho_hb_3d * rho_sol_3d))
-
-                dL_dxi_asu = grid.full_3d_to_asu_grad(dL_dxi_3d)
-                dL_dg_in_bar = dL_dxi_asu * expit(4.0 * (g_in_bar - 1.0))
-                dL_dg_cur = np.outer(mw, dL_dg_in_bar)
-                dL_ddU_cum_next = dL_ddU_cum_prev
-
-        # 3. Backprop through initial solute step g0_m
-        dg0_dU, dg0_dz = _dg_dU_and_dz0(g0_m, U_sol, spec.use_langmuir, alpha)
-        dL_dUsol += dL_dg_cur * dg0_dU
-        if spec.use_langmuir:
-            grad_logit_alpha += float(np.sum(dL_dg_cur * dg0_dz))
+        dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet = _pullback_oz_and_pauli_to_Usol(
+            spec, grid, mw, U_sol, v_oz, w_tet, tape, dL_dgO_m, w_fft=w_fft
+        )
 
         if getattr(ds, 'Phi_O_flat', None) is not None:
             PhiO = ds.Phi_O_flat if ds.Phi_O_flat.shape[1] == spec.n_pmf else ds.Phi_O_flat[:, :spec.n_pmf]
@@ -1752,8 +2469,16 @@ def compute_pmf_density_with_pullback(spec: WaterFieldSpec, ds, theta, ds_index=
         if spec.use_tet_oz:
             grad_theta[idx:idx + 4] = grad_wtet
             idx += 4
-        if spec.use_epol and E2d is not None:
-            grad_theta[idx:idx + 3] = dL_dUsol.ravel() @ E2d
+        if spec.use_epol:
+            if E2d is not None:
+                grad_theta[idx:idx + 3] = dL_dUsol.ravel() @ E2d
+            idx += 3
+        if spec.use_hpol:
+            idx += spec.n_hpol
+        if spec.use_cage:
+            if C2d is not None:
+                grad_theta[idx:idx + spec.n_cage] = dL_dUsol.ravel() @ C2d
+            idx += spec.n_cage
 
         return grad_theta
 
@@ -1761,9 +2486,9 @@ def compute_pmf_density_with_pullback(spec: WaterFieldSpec, ds, theta, ds_index=
 
 
 def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights, theta, B_map: float = 5.0,
-                   return_per_member: bool = False, charges=None):
+                   return_per_member: bool = False, charges=None, return_aux: bool = False):
     """Memory-lean, zero-feature-tensor forward evaluation `(g_hat_asu, gO_bar_asu)` for inference (`surfnturf predict`)."""
-    w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, _ = spec.unpack_all(theta)
+    w_pmf, logit_alpha, v_oz, w_tet, w_epol, w_hpol, w_cage, psi_bintr, _ = spec.unpack_ext(theta)
     M = len(members)
     n_asu = grid.n_asu
     mw = np.asarray(member_weights, dtype=np.float64)
@@ -1786,11 +2511,13 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
         gH_bar = None
 
     include_epol = bool(spec.use_epol and w_epol is not None)
+    need_cp = bool(spec.use_cage or spec.use_bintr or return_aux)
     pts = grid.asu_xyz
-    tree_grid = cKDTree(pts)
+    bk = get_backend()
+    tree_grid = cKDTree(pts) if bk == 'python' else None
     vox_vol = float(grid.cell.volume) / float(grid.nvox)
 
-    def _eval_atom_subset(xyz_sub, typ_sub, q_sub=None):
+    def _eval_atom_subset(xyz_sub, typ_sub, q_sub=None, d_sub=None):
         u_vec = np.zeros(n_asu, dtype=np.float64)
         lst_vec = np.zeros(n_asu, dtype=np.float64) if include_hpol else None
         rh_vec = np.zeros(n_asu, dtype=np.float64) if include_hpol else None
@@ -1798,57 +2525,74 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
         ep_tup = (
             np.zeros(n_asu), np.zeros(n_asu), np.zeros(n_asu), np.zeros(n_asu), np.zeros(n_asu)
         ) if include_epol else None
+        cp_tup = _zero_cage_pin_additive(n_asu) if need_cp else None
 
         if len(xyz_sub) == 0:
-            return u_vec, lst_vec, rh_vec, hb_vec, ep_tup
+            return u_vec, lst_vec, rh_vec, hb_vec, ep_tup, cp_tup
 
         if spec.n_types == 10 and np.any(typ_sub >= 10):
             keep = typ_sub < 10
             xyz_use, typ_use = xyz_sub[keep], typ_sub[keep]
+            d_use = d_sub[keep] if d_sub is not None else None
         else:
             xyz_use, typ_use = xyz_sub, typ_sub
+            d_use = d_sub
 
         SX, Si = grid.sym_expand(xyz_use, cutoff_A=R_CUT, dedup_self=True)
         if len(SX) > 0:
             St = typ_use[Si]
-            nb = tree_grid.query_ball_point(SX, R_CUT)
-            lens = np.array([len(x) for x in nb], dtype=np.int32)
-            if lens.sum() > 0:
-                ai = np.repeat(np.arange(len(SX), dtype=np.int32), lens)
-                pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
-                d = np.linalg.norm(pts[pi] - SX[ai], axis=1)
-                ti = St[ai]
-
-                (k0, b0), (k1, b1), (k2, b2), (k3, b3) = _bspline_weights(d, R_MIN, DR, N_KNOTS)
-                u_pair = (
-                    W_pmf_pad[ti, k0] * b0
-                    + W_pmf_pad[ti, k1] * b1
-                    + W_pmf_pad[ti, k2] * b2
-                    + W_pmf_pad[ti, k3] * b3
+            if bk != 'python':
+                u_vec, lst_vec, rh_vec = accel_eval_pmf_direct(
+                    grid, SX, St, int(spec.n_types), include_hpol, W_pmf_pad, W_h_pad, bk
                 )
-                u_vec = np.bincount(pi, weights=u_pair, minlength=n_asu)
+            else:
+                chunk_sz = 256
+                for c0 in range(0, len(SX), chunk_sz):
+                    c1 = min(c0 + chunk_sz, len(SX))
+                    SX_c = SX[c0:c1]
+                    St_c = St[c0:c1]
+                    nb = tree_grid.query_ball_point(SX_c, R_CUT, workers=w_fft)
+                    lens = np.array([len(x) for x in nb], dtype=np.int32)
+                    if lens.sum() == 0:
+                        continue
+                    ai = np.repeat(np.arange(len(SX_c), dtype=np.int32), lens)
+                    pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
+                    d = np.linalg.norm(pts[pi] - SX_c[ai], axis=1)
+                    ti = St_c[ai]
 
-                if include_hpol:
-                    real_m = np.ones_like(ti, dtype=bool) if two_type else (ti < 10)
-                    if np.any(real_m):
-                        pr, dr, tr = pi[real_m], d[real_m], ti[real_m]
-                        is_h_atom = np.zeros_like(tr, dtype=bool) if two_type else ((tr == 4) | (tr == 5) | (tr == 8))
-                        r_clash = np.where(is_h_atom, 1.25, 1.55)
-                        close = dr < (r_clash + 0.80)
-                        if np.any(close):
-                            l_excl = -np.logaddexp(0.0, -(dr[close] - r_clash[close]) / 0.12)
-                            lst_vec = np.bincount(pr[close], weights=l_excl, minlength=n_asu)
-                        acc_mask = ((tr == 0) if two_type else ((tr == 0) | (tr == 1) | (tr == 2))) & (dr < RH_CUT)
-                        if np.any(acc_mask):
-                            pi_a, d_a, ti_a = pr[acc_mask], dr[acc_mask], tr[acc_mask]
-                            (hk0, hb0), (hk1, hb1), (hk2, hb2), (hk3, hb3) = _bspline_weights(d_a, RH_MIN, DRH, N_HKNOTS)
-                            h_pair = (
-                                W_h_pad[ti_a, hk0] * hb0
-                                + W_h_pad[ti_a, hk1] * hb1
-                                + W_h_pad[ti_a, hk2] * hb2
-                                + W_h_pad[ti_a, hk3] * hb3
-                            )
-                            rh_vec = np.bincount(pi_a, weights=h_pair, minlength=n_asu)
+                    (k0, b0), (k1, b1), (k2, b2), (k3, b3) = _bspline_weights(d, R_MIN, DR, N_KNOTS)
+                    u_pair = (
+                        W_pmf_pad[ti, k0] * b0
+                        + W_pmf_pad[ti, k1] * b1
+                        + W_pmf_pad[ti, k2] * b2
+                        + W_pmf_pad[ti, k3] * b3
+                    )
+                    u_vec += np.bincount(pi, weights=u_pair, minlength=n_asu)
+
+                    if include_hpol:
+                        real_m = np.ones_like(ti, dtype=bool) if two_type else (ti < 10)
+                        if np.any(real_m):
+                            pr, dr, tr = pi[real_m], d[real_m], ti[real_m]
+                            is_h_atom = np.zeros_like(tr, dtype=bool) if two_type else ((tr == 4) | (tr == 5) | (tr == 8))
+                            r_clash = np.where(is_h_atom, 1.25, 1.55)
+                            close = dr < (r_clash + 0.80)
+                            if np.any(close):
+                                l_excl = -np.logaddexp(0.0, -(dr[close] - r_clash[close]) / 0.12)
+                                lst_vec += np.bincount(pr[close], weights=l_excl, minlength=n_asu)
+                            acc_mask = ((tr == 0) if two_type else ((tr == 0) | (tr == 1) | (tr == 2))) & (dr < RH_CUT)
+                            if np.any(acc_mask):
+                                pi_a, d_a, ti_a = pr[acc_mask], dr[acc_mask], tr[acc_mask]
+                                (hk0, hb0), (hk1, hb1), (hk2, hb2), (hk3, hb3) = _bspline_weights(d_a, RH_MIN, DRH, N_HKNOTS)
+                                h_pair = (
+                                    W_h_pad[ti_a, hk0] * hb0
+                                    + W_h_pad[ti_a, hk1] * hb1
+                                    + W_h_pad[ti_a, hk2] * hb2
+                                    + W_h_pad[ti_a, hk3] * hb3
+                                )
+                                rh_vec += np.bincount(pi_a, weights=h_pair, minlength=n_asu)
+
+        if need_cp:
+            cp_tup = _compute_cage_and_pin_additive(grid, tree_grid, xyz_use, typ_use, dir_sub=d_use, two_type=two_type)
 
         real_atoms = np.ones(len(typ_sub), dtype=bool) if two_type else (typ_sub < 10)
         xyz_r = xyz_sub[real_atoms]
@@ -1859,15 +2603,18 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
             if np.any(pol_hv):
                 SP, _ = grid.sym_expand(xyz_r[pol_hv], cutoff_A=1.8, dedup_self=True)
                 if len(SP) > 0:
-                    nb_p = tree_grid.query_ball_point(SP, 1.5)
-                    lp = np.array([len(x) for x in nb_p], dtype=np.int32)
-                    if lp.sum() > 0:
-                        ap = np.repeat(np.arange(len(SP), dtype=np.int32), lp)
-                        pp = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_p if len(x)])
-                        dp = np.linalg.norm(pts[pp] - SP[ap], axis=1)
-                        sig_b = 0.40
-                        norm_vox = vox_vol / ((2.0 * math.pi * sig_b * sig_b) ** 1.5)
-                        hb_vec = np.bincount(pp, weights=norm_vox * np.exp(-0.5 * (dp / sig_b) ** 2), minlength=n_asu)
+                    if bk != 'python':
+                        hb_vec = accel_eval_sol_hb(grid, SP, vox_vol, bk)
+                    else:
+                        nb_p = tree_grid.query_ball_point(SP, 1.5)
+                        lp = np.array([len(x) for x in nb_p], dtype=np.int32)
+                        if lp.sum() > 0:
+                            ap = np.repeat(np.arange(len(SP), dtype=np.int32), lp)
+                            pp = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_p if len(x)])
+                            dp = np.linalg.norm(pts[pp] - SP[ap], axis=1)
+                            sig_b = 0.40
+                            norm_vox = vox_vol / ((2.0 * math.pi * sig_b * sig_b) ** 1.5)
+                            hb_vec = np.bincount(pp, weights=norm_vox * np.exp(-0.5 * (dp / sig_b) ** 2), minlength=n_asu)
 
         if include_epol and len(xyz_r) > 0:
             if q_sub is not None and len(q_sub) == len(typ_sub):
@@ -1878,17 +2625,35 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
                 q_r = _DEFAULT_CLASS_Q[np.clip(typ_r, 0, len(_DEFAULT_CLASS_Q) - 1)]
             ep_tup = _compute_epol_additive_terms(grid, tree_grid, xyz_r, typ_r, q_r)
 
-        return u_vec, lst_vec, rh_vec, hb_vec, ep_tup
+        return u_vec, lst_vec, rh_vec, hb_vec, ep_tup, cp_tup
 
-    (com_xyz, com_typ, com_q), diff_members = _partition_common_and_diff_members(members, charges=charges)
-    u_com, lst_com, rh_com, hb_com, ep_com = _eval_atom_subset(
-        com_xyz, com_typ, (com_q if len(com_q) else None)
-    )
+    if need_cp:
+        dirs_list = [_extract_member_bond_dirs(x, t) for x, t in members]
+        (com_xyz, com_typ, com_q, com_dir), diff_members = _partition_common_and_diff_members(
+            members, charges=charges, dirs=dirs_list
+        )
+        u_com, lst_com, rh_com, hb_com, ep_com, cp_com = _eval_atom_subset(
+            com_xyz, com_typ, (com_q if len(com_q) else None), com_dir
+        )
+    else:
+        (com_xyz, com_typ, com_q), diff_members = _partition_common_and_diff_members(members, charges=charges)
+        u_com, lst_com, rh_com, hb_com, ep_com, cp_com = _eval_atom_subset(
+            com_xyz, com_typ, (com_q if len(com_q) else None), None
+        )
 
     U_sol = np.empty((M, n_asu), dtype=np.float64)
     sol_hb_asu = hb_com.copy() if spec.use_tet_oz else None
-    for m, (xyz_d, typ_d, q_d) in enumerate(diff_members):
-        u_d, lst_d, rh_d, hb_d, ep_d = _eval_atom_subset(xyz_d, typ_d, q_d)
+    tpin_m = np.zeros((M, n_asu), dtype=np.float64) if need_cp else None
+    pnear_m = np.zeros((M, n_asu), dtype=np.float64) if need_cp else None
+    gcore_m = np.ones((M, n_asu), dtype=np.float64) if need_cp else None
+
+    for m, diff_rec in enumerate(diff_members):
+        if need_cp:
+            xyz_d, typ_d, q_d, dir_d = diff_rec
+        else:
+            xyz_d, typ_d, q_d = diff_rec
+            dir_d = None
+        u_d, lst_d, rh_d, hb_d, ep_d, cp_d = _eval_atom_subset(xyz_d, typ_d, q_d, dir_d)
         U_sol[m] = u_com + u_d
         if include_epol:
             ef = _epol_features_from_additive(
@@ -1896,6 +2661,13 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
                 ep_com[3] + ep_d[3], ep_com[4] + ep_d[4],
             )
             U_sol[m] += ef @ w_epol
+        if need_cp:
+            cf_m, tp_m, pn_m, gc_m = _cage_and_pin_from_additive(_add_cage_pin_tuples(cp_com, cp_d))
+            if spec.use_cage and w_cage is not None:
+                U_sol[m] += cf_m @ w_cage
+            tpin_m[m] = tp_m
+            pnear_m[m] = pn_m
+            gcore_m[m] = gc_m
         if spec.use_tet_oz:
             sol_hb_asu += mw[m] * hb_d
         if include_hpol:
@@ -1904,22 +2676,61 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
                 gH_m[m] = hm
             gH_bar += mw[m] * hm
 
+    T_pin_asu, P_near_asu = (
+        _reduce_pin_and_near_asu(tpin_m, pnear_m, gcore_m, mw) if need_cp else (None, None)
+    )
     F_hbsol = sp_fft.rfftn(grid.asu_to_full_3d(sol_hb_asu), axes=(0, 1, 2), workers=w_fft) if spec.use_tet_oz else None
     gO_m, gO_bar, _ = _run_oz_and_pauli_forward(
         spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hbsol, need_grad=False, fft_workers=w_fft
     )
 
+    B_tot_asu = None
+    rho_3d = None
     if spec.use_blur:
-        Kw, Kh = grid.water_kernel(B_map)
-        gO_3d = grid.asu_to_full_3d(gO_bar)
-        F_elec = Kw * sp_fft.rfftn(grid.n_bulk * gO_3d, axes=(0, 1, 2), workers=w_fft)
-        if gH_bar is not None:
-            gH_3d = grid.asu_to_full_3d(gH_bar)
-            F_elec = F_elec + Kh * sp_fft.rfftn(grid.n_bulk * gH_3d, axes=(0, 1, 2), workers=w_fft)
-        rho_3d = sp_fft.irfftn(F_elec, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-        g_hat = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
+        if spec.use_bintr and psi_bintr is not None:
+            rho_3d, B_tot_asu, _ = _render_bintr_and_pullback(
+                grid, gO_bar, gH_bar, T_pin_asu, P_near_asu, psi_bintr, B_map, need_grad=False, fft_workers=w_fft
+            )
+            g_hat = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
+        else:
+            if bk != 'python':
+                rho_3d, g_hat = accel_blur_single_b_fwd(grid, gO_bar, gH_bar, B_map, w_fft, bk)
+            else:
+                Kw, Kh = grid.water_kernel(B_map)
+                gO_3d = grid.asu_to_full_3d(gO_bar)
+                F_elec = Kw * sp_fft.rfftn(grid.n_bulk * gO_3d, axes=(0, 1, 2), workers=w_fft)
+                if gH_bar is not None:
+                    gH_3d = grid.asu_to_full_3d(gH_bar)
+                    F_elec = F_elec + Kh * sp_fft.rfftn(grid.n_bulk * gH_3d, axes=(0, 1, 2), workers=w_fft)
+                rho_3d = sp_fft.irfftn(F_elec, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+                g_hat = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
     else:
         g_hat = gO_bar
+
+    if return_aux:
+        s_open = _repulsive_open_indicator(U_sol)
+        f_open_asu = np.clip((mw @ s_open) / _COND_SIG_REF, 0.0, 1.0)
+        gcore_bar = (mw @ gcore_m) if gcore_m is not None else f_open_asu
+        solute_hv_m = []
+        for x_m, t_m in members:
+            if two_type:
+                solute_hv_m.append(np.asarray(x_m, dtype=np.float64))
+            else:
+                hv_sel = (t_m < 10) & (t_m != 4) & (t_m != 5) & (t_m != 8)
+                solute_hv_m.append(np.asarray(x_m[hv_sel], dtype=np.float64))
+        aux = {
+            'rho_3d': rho_3d,
+            'f_open_asu': f_open_asu,
+            'gcore_asu': gcore_bar,
+            'T_pin_asu': T_pin_asu,
+            'P_near_asu': P_near_asu,
+            'B_tot_asu': B_tot_asu if B_tot_asu is not None else np.full(n_asu, float(B_map), dtype=np.float64),
+            'solute_hv_xyz_m': solute_hv_m,
+            'member_weights': mw,
+        }
+        if return_per_member:
+            return g_hat, gO_bar, gO_m, gH_m, aux
+        return g_hat, gO_bar, aux
 
     if return_per_member:
         return g_hat, gO_bar, gO_m, gH_m
@@ -1931,6 +2742,7 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
     """Evaluate predicted `g_hat` on ASU (and loss + exact analytical gradient w.r.t. `theta` and optionally `B_map`)."""
     grid = ds.grid
     mw = ds.mw
+    _, _, _, _, _, _, _, psi_bintr, _ = spec.unpack_ext(theta)
     gO_m, gH_m, scale_k, pb_theta = compute_pmf_density_with_pullback(
         spec, ds, theta, ds_index=ds_index, need_grad=compute_grad, use_f32_blas=False
     )
@@ -1938,14 +2750,23 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
     gH_bar = (mw @ gH_m) if gH_m is not None else None
 
     w_fft = max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+    pb_bintr = None
     if spec.use_blur:
-        gO_3d = grid.asu_to_full_3d(gO_bar)
-        F_elec = ds.Kw * sp_fft.rfftn(grid.n_bulk * gO_3d, axes=(0, 1, 2), workers=w_fft)
-        if gH_bar is not None:
-            gH_3d = grid.asu_to_full_3d(gH_bar)
-            F_elec = F_elec + ds.Kh * sp_fft.rfftn(grid.n_bulk * gH_3d, axes=(0, 1, 2), workers=w_fft)
-        rho_3d = sp_fft.irfftn(F_elec, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-        g_hat_base = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
+        if spec.use_bintr and psi_bintr is not None:
+            F_elec = None
+            rho_3d, _, pb_bintr = _render_bintr_and_pullback(
+                grid, gO_bar, gH_bar, getattr(ds, 'T_pin_asu', None), getattr(ds, 'P_near_asu', None),
+                psi_bintr, ds.B_map, need_grad=compute_grad, fft_workers=w_fft, warn_missing=True,
+            )
+            g_hat_base = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
+        else:
+            gO_3d = grid.asu_to_full_3d(gO_bar)
+            F_elec = ds.Kw * sp_fft.rfftn(grid.n_bulk * gO_3d, axes=(0, 1, 2), workers=w_fft)
+            if gH_bar is not None:
+                gH_3d = grid.asu_to_full_3d(gH_bar)
+                F_elec = F_elec + ds.Kh * sp_fft.rfftn(grid.n_bulk * gH_3d, axes=(0, 1, 2), workers=w_fft)
+            rho_3d = sp_fft.irfftn(F_elec, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+            g_hat_base = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
     else:
         F_elec = None
         g_hat_base = gO_bar
@@ -1984,25 +2805,30 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
     dL_dlogk = float(np.sum(dL_dghat * g_hat))
     dL_dbase = dL_dghat * scale_k
 
+    grad_psi_bintr = None
     if spec.use_blur:
         g_rho_3d = grid.asu_to_full_3d((dL_dbase / RHO_BULK) / grid.orbit_mult)
         F_grho = sp_fft.rfftn(g_rho_3d, axes=(0, 1, 2), workers=w_fft)
-        grad_gO_3d = grid.n_bulk * sp_fft.irfftn(ds.Kw * F_grho, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-        dL_dgO_bar = grid.full_3d_to_asu_grad(grad_gO_3d)
-        if gH_bar is not None:
-            grad_gH_3d = grid.n_bulk * sp_fft.irfftn(ds.Kh * F_grho, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-            dL_dgH_bar = grid.full_3d_to_asu_grad(grad_gH_3d)
+        if pb_bintr is not None:
+            dL_dgO_bar, dL_dgH_bar, grad_psi_bintr, grad_B_bintr = pb_bintr(F_grho)
+            grad_B = grad_B_bintr if return_grad_B else 0.0
         else:
-            dL_dgH_bar = None
-        if return_grad_B:
-            nw = grid.shape[2]
-            rfft_w = np.full(nw // 2 + 1, 2.0, dtype=np.float64)
-            rfft_w[0] = 1.0
-            if nw % 2 == 0:
-                rfft_w[-1] = 1.0
-            grad_B = -float(np.sum(rfft_w * grid.stol2 * np.real(np.conj(F_grho) * F_elec))) / float(grid.nvox)
-        else:
-            grad_B = 0.0
+            grad_gO_3d = grid.n_bulk * sp_fft.irfftn(ds.Kw * F_grho, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+            dL_dgO_bar = grid.full_3d_to_asu_grad(grad_gO_3d)
+            if gH_bar is not None:
+                grad_gH_3d = grid.n_bulk * sp_fft.irfftn(ds.Kh * F_grho, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+                dL_dgH_bar = grid.full_3d_to_asu_grad(grad_gH_3d)
+            else:
+                dL_dgH_bar = None
+            if return_grad_B:
+                nw = grid.shape[2]
+                rfft_w = np.full(nw // 2 + 1, 2.0, dtype=np.float64)
+                rfft_w[0] = 1.0
+                if nw % 2 == 0:
+                    rfft_w[-1] = 1.0
+                grad_B = -float(np.sum(rfft_w * grid.stol2 * np.real(np.conj(F_grho) * F_elec))) / float(grid.nvox)
+            else:
+                grad_B = 0.0
     else:
         dL_dgO_bar = dL_dbase
         dL_dgH_bar = None
@@ -2011,6 +2837,12 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
     dL_dgO_m = np.outer(mw, dL_dgO_bar)
     dL_dgH_m = np.outer(mw, dL_dgH_bar) if dL_dgH_bar is not None else None
     grad_theta = pb_theta(dL_dgO_m, dL_dgH_m, dL_dlogk)
+    if grad_psi_bintr is not None and spec.use_bintr:
+        i_bi = (
+            spec.n_pmf + spec.n_alpha + spec.n_oz + spec.n_tet
+            + spec.n_epol + spec.n_hpol + spec.n_cage
+        )
+        grad_theta[i_bi:i_bi + spec.n_bintr] = grad_psi_bintr
 
     if return_grad_B:
         return loss, grad_theta, grad_B, g_hat, gO_bar
@@ -2019,6 +2851,9 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
 
 def solv_to_fpart(solv_3d, cell_volume, hkl):
     """Direct FFT structure factors F_part(h) matching gemmi.transform_map_to_f_phi (+2*pi*i convention)."""
+    bk = get_backend()
+    if bk != 'python':
+        return accel_solv_to_fpart(solv_3d, cell_volume, hkl, bk)
     nu, nv, nw = solv_3d.shape
     hkl = np.asarray(hkl, dtype=np.int64)
     F_grid = np.fft.ifftn(np.asarray(solv_3d, dtype=np.float64), axes=(0, 1, 2))
@@ -2035,6 +2870,9 @@ def solv_to_fpart(solv_3d, cell_volume, hkl):
 
 def fpart_grad_to_asu(grid: ASUGrid, g_hat, hkl, dL_dFpart, clamp_nonneg=True):
     """Exact adjoint of `solv_3d = maximum(asu_to_full_3d(g_hat) * RHO_BULK, 0) -> solv_to_fpart(...)`."""
+    bk = get_backend()
+    if bk != 'python':
+        return accel_fpart_grad_to_asu(grid, g_hat, hkl, dL_dFpart, clamp_nonneg, RHO_BULK, bk)
     nu, nv, nw = grid.shape
     hkl = np.asarray(hkl, dtype=np.int64)
     in_nyq = (
@@ -2140,7 +2978,7 @@ def fit_kmask_per_bin(f_calc, f_part, k_tot, f_obs, work_mask, bin_idx, n_bins,
 
 def smoothness_penalty_and_grad(spec: WaterFieldSpec, theta, lam_pmf=2e-3, lam_hpol=2e-3, lam_oz=1e-4, lam_extra=2e-4):
     """Second-difference spline curvature & L2 regularization across all active parameter blocks."""
-    w_pmf, _, v_oz, w_tet, w_epol, w_hpol, _ = spec.unpack_all(theta)
+    w_pmf, _, v_oz, w_tet, w_epol, w_hpol, w_cage, psi_bintr, _ = spec.unpack_ext(theta)
     grad = np.zeros_like(theta)
     pen = 0.0
 
@@ -2187,6 +3025,18 @@ def smoothness_penalty_and_grad(spec: WaterFieldSpec, theta, lam_pmf=2e-3, lam_h
         gH[:, 2:] += lam_hpol * dh2
         gH[:, :N_HKNOTS] += 0.2 * lam_hpol * H
         grad[idx:idx + spec.n_hpol] = gH[:, :N_HKNOTS].ravel()
+        idx += spec.n_hpol
+
+    if spec.use_cage and w_cage is not None:
+        pen += 0.5 * lam_extra * float(np.sum(w_cage ** 2))
+        grad[idx:idx + spec.n_cage] = lam_extra * w_cage
+        idx += spec.n_cage
+
+    if spec.use_bintr and psi_bintr is not None:
+        reg_b = psi_bintr - np.array([-1.10, -0.10, -0.20], dtype=np.float64)
+        pen += 0.5 * lam_extra * float(np.sum(reg_b ** 2))
+        grad[idx:idx + spec.n_bintr] = lam_extra * reg_b
+        idx += spec.n_bintr
 
     return pen, grad
 
@@ -2200,13 +3050,28 @@ def param_bounds(spec: WaterFieldSpec):
     if spec.use_langmuir:
         bounds.append((-6.5 if (spec.use_tet_oz or spec.use_pauli_cap) else -6.0, -0.8))
     if spec.use_oz:
-        bounds.extend([(-5.0, 5.0)] * spec.n_oz)
+        if spec.oz_phys_bounds and spec.n_oz >= 3:
+            # 1.25 A and 1.90 A: repulsive oxygen hard-core exclusion moat (>= 0);
+            # 2.80 A: attractive first water-water H-bond shell (<= 0).
+            oz_b = [(0.0, 5.0), (0.0, 5.0), (-4.0, 0.0)]
+            for _ in range(spec.n_oz - 3):
+                oz_b.append((-4.0, 4.0))
+            bounds.extend(oz_b)
+        else:
+            bounds.extend([(-5.0, 5.0)] * spec.n_oz)
     if spec.use_tet_oz:
-        bounds.extend([(0.0, 4.0), (-4.0, 0.5), (-2.0, 2.0), (-3.0, 3.0)])
+        if spec.oz_phys_bounds:
+            bounds.extend([(0.0, 4.0), (-4.0, 0.0), (-2.0, 0.5), (-3.0, 3.0)])
+        else:
+            bounds.extend([(0.0, 4.0), (-4.0, 0.5), (-2.0, 2.0), (-3.0, 3.0)])
     if spec.use_epol:
         bounds.extend([(-4.0, 4.0), (-4.0, 4.0), (-4.0, 4.0)])
     if spec.use_hpol:
         bounds.extend([(-4.0, 4.0)] * spec.n_hpol)
+    if spec.use_cage:
+        bounds.extend([(-5.0, 1.0)] * spec.n_cage)
+    if spec.use_bintr:
+        bounds.extend([(-4.0, 3.0), (-3.5, 3.5), (-3.5, 3.5)])
     if spec.fit_box_scale:
         bounds.extend([(-0.35, 0.35)] * spec.n_scale)
     return bounds

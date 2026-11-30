@@ -113,8 +113,12 @@ class TestVacuumHazeAndK1Ruler(unittest.TestCase):
             Phi_O, Phi_H, st_H, _, ext = fast_build_asu_and_mobility(
                 grid, mem, bis, n_types=spec.n_types, include_hpol=spec.use_hpol,
                 include_tet_oz=spec.use_tet_oz, member_weights=wts, return_extra=True,
+                include_cage=spec.use_cage, include_bintr=spec.use_bintr,
             )
-            ds = SlimDatasetBundle("j", grid, 5.0, Phi_O, Phi_H, st_H, member_weights=wts, F_hbsol=ext["F_hbsol"])
+            ds = SlimDatasetBundle(
+                "j", grid, 5.0, Phi_O, Phi_H, st_H, member_weights=wts, F_hbsol=ext["F_hbsol"],
+                Cage_feats=ext["Cage_feats"], T_pin_asu=ext["T_pin_asu"], P_near_asu=ext["P_near_asu"],
+            )
             rend = MultiBRenderer(grid, fft_workers=1)
             H = np.array([[h, k, l] for h in range(-4, 5) for k in range(0, 5) for l in range(0, 5)
                           if (h, k, l) != (0, 0, 0)], dtype=np.int64)

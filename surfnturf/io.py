@@ -9,7 +9,8 @@ from scipy.spatial import cKDTree
 from .data import get_pretrained_weights_path, load_bmob_phys_preset
 from .field import (
     RHO_BULK, ASUGrid, WaterFieldSpec, _gemmi_chain_icode,
-    classify_conformer_atoms, load_ensemble, forward_direct, solv_to_fpart
+    classify_conformer_atoms, load_ensemble, forward_direct, solv_to_fpart,
+    eval_bintr_asu_and_pullback,
 )
 from .bmob import (
     build_mobility_features, load_ensemble_with_bfac,
@@ -96,6 +97,10 @@ def load_saved_spec_and_theta(npz_or_variant="l2"):
     use_epol = bool(D["use_epol"]) if "use_epol" in D else False
     use_pauli_cap = bool(D["use_pauli_cap"]) if "use_pauli_cap" in D else False
     zero_bulk_offset = bool(D["zero_bulk_offset"]) if "zero_bulk_offset" in D else False
+    use_cage = bool(D["use_cage"]) if "use_cage" in D else False
+    use_cond_oz = bool(D["use_cond_oz"]) if "use_cond_oz" in D else False
+    oz_phys_bounds = bool(D["oz_phys_bounds"]) if "oz_phys_bounds" in D else False
+    use_bintr = bool(D["use_bintr"]) if "use_bintr" in D else False
 
     spec = WaterFieldSpec(
         n_types=n_types,
@@ -111,6 +116,10 @@ def load_saved_spec_and_theta(npz_or_variant="l2"):
         use_epol=use_epol,
         use_pauli_cap=use_pauli_cap,
         zero_bulk_offset=zero_bulk_offset,
+        use_cage=use_cage,
+        use_cond_oz=use_cond_oz,
+        oz_phys_bounds=oz_phys_bounds,
+        use_bintr=use_bintr,
     )
     theta_raw = D["theta"].astype(np.float64)
     theta = theta_raw[:spec.n_params].copy()
@@ -132,6 +141,10 @@ def save_spec_and_theta(npz_path: str, spec: WaterFieldSpec, theta: np.ndarray, 
         "use_epol": np.bool_(spec.use_epol),
         "use_pauli_cap": np.bool_(spec.use_pauli_cap),
         "zero_bulk_offset": np.bool_(spec.zero_bulk_offset),
+        "use_cage": np.bool_(spec.use_cage),
+        "use_cond_oz": np.bool_(spec.use_cond_oz),
+        "oz_phys_bounds": np.bool_(spec.oz_phys_bounds),
+        "use_bintr": np.bool_(spec.use_bintr),
         "theta": np.asarray(theta[:spec.n_params], dtype=np.float64),
     }
     if extra_meta:
@@ -335,15 +348,65 @@ def _sample_structure_for_target(target_path: str) -> gemmi.Structure:
     return gemmi.read_structure(target_path)
 
 
+def _extract_pdb_solute_alt_heavy_atoms(target_path: str, alt: str = "all"):
+    """Extract blank-altloc and per-altloc-letter heavy solute atom coordinates (`G7` clash & altloc tagging)."""
+    if target_path is None or os.path.isdir(str(target_path)):
+        return None
+    st = gemmi.read_structure(str(target_path))
+    if len(st) == 0:
+        return None
+    blank_xyz = []
+    by_alt_xyz = {}
+    by_alt_occ = {}
+    for ch in st[0]:
+        for r in ch:
+            if r.name in ("HOH", "WAT", "DOD"):
+                continue
+            for a in r:
+                if a.occ <= 0 or a.element.name in ("H", "D"):
+                    continue
+                alt_s = a.altloc.strip() if a.altloc != "\0" else ""
+                if alt != "all" and alt_s and alt_s != alt:
+                    continue
+                if not alt_s or alt != "all":
+                    blank_xyz.append(a.pos.tolist())
+                else:
+                    by_alt_xyz.setdefault(alt_s, []).append(a.pos.tolist())
+                    by_alt_occ.setdefault(alt_s, []).append(float(a.occ))
+    alts_out = {}
+    for L in sorted(by_alt_xyz.keys()):
+        # Complete conformer L includes all blank-altloc heavy atoms + altloc-L heavy atoms
+        pts_L = blank_xyz + by_alt_xyz[L]
+        alts_out[L] = (float(np.median(by_alt_occ[L])), np.asarray(pts_L, dtype=np.float64).reshape(-1, 3))
+    return {
+        "blank": np.asarray(blank_xyz, dtype=np.float64).reshape(-1, 3),
+        "alts": alts_out,
+    }
+
+
+def _resolve_condense_flag(condense, spec: WaterFieldSpec) -> bool:
+    c = str(condense if condense is not None else "auto").strip().lower()
+    if c in ("1", "on", "true", "yes"):
+        return True
+    if c in ("0", "off", "false", "no", "none", "auto"):
+        return False
+    raise ValueError(f"Invalid condense={condense!r}; expected 'auto', 'on'/'1', or 'off'/'0'")
+
+
 def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, grid_spacing: float = 0.45,
                             exact_shape=None, alt: str = "all", nconf: int = 32, mode: str = "auto",
                             bmob_preset: str = None, members_override=None, weights_override=None,
-                            cell_override=None, sg_override=None, charges_override=None, complete_h: bool = True):
+                            cell_override=None, sg_override=None, charges_override=None, complete_h: bool = True,
+                            condense: str = "auto", divots_pdb_out: str = None, residual_bulk_out: str = None):
     """Predict `(cell, sg, grid, members, want_3d, cannot_3d, solv_3d)` for any PDB/mmCIF or member directory."""
+    from .condense import condense_hydration_divots, write_predicted_divots_pdb
+
     spec, theta = load_saved_spec_and_theta(weights)
     two_type = (spec.n_types == 2)
     need_lp = bool(spec.use_lp)
     need_q = bool(spec.use_epol)
+    do_condense = _resolve_condense_flag(condense, spec)
+    need_cond_pass = bool(do_condense or divots_pdb_out or residual_bulk_out)
 
     if bmob_preset is not None and members_override is None:
         st = _sample_structure_for_target(target_path)
@@ -370,9 +433,16 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
             else choose_sg_grid_shape(cell, sg, grid_spacing)
         )
         grid = ASUGrid(cell, sg, shape, step=1)
-        _, gO_asu, gO_m, gH_m = forward_direct(
-            spec, grid, members, wts, theta, B_map=B_map, return_per_member=True, charges=charges
-        )
+        if need_cond_pass or spec.use_bintr:
+            _, gO_asu, gO_m, gH_m, aux = forward_direct(
+                spec, grid, members, wts, theta, B_map=B_map,
+                return_per_member=True, charges=charges, return_aux=True,
+            )
+        else:
+            _, gO_asu, gO_m, gH_m = forward_direct(
+                spec, grid, members, wts, theta, B_map=B_map, return_per_member=True, charges=charges
+            )
+            aux = None
         mob_feat = build_mobility_features(grid, members, bisos, two_type_heavy_only=two_type)
         mob_asu = reduce_mobility_features_to_asu(mob_feat, wts)
         phys_spec = PhysicalBMobSpec()
@@ -382,11 +452,36 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
             gamma_teth=pdict["gamma_teth"], B_far=pdict["B_far"], d_far=pdict["d_far"]
         )
         z_phys, _, _ = phys_spec.forward_with_pullback(mob_asu, psi)
+        if spec.use_bintr:
+            _, _, _, _, _, _, _, psi_bintr, _ = spec.unpack_ext(theta)
+            b_intr_asu, _ = eval_bintr_asu_and_pullback(
+                grid.n_asu, aux.get("T_pin_asu"), aux.get("P_near_asu"), psi_bintr
+            )
+            z_render = np.log(np.maximum(np.exp(z_phys) - b_intr_asu[None, :], 0.65))
+        else:
+            b_intr_asu = None
+            z_render = z_phys
         renderer = MultiBRenderer(grid)
-        g_hat_asu, _, _ = renderer.render_and_pullback(gO_m, gH_m, wts, z_phys, scale_k=1.0, compute_grad=False)
+        g_hat_asu, B_eff_asu, _ = renderer.render_and_pullback(
+            gO_m, gH_m, wts, z_render, scale_k=1.0, compute_grad=False, b_intr_asu=b_intr_asu
+        )
         want_3d = grid.asu_to_full_3d(gO_asu)
         cannot_3d = 1.0 - np.clip(want_3d / 0.5, 0.0, 1.0)
         solv_3d = np.maximum(grid.asu_to_full_3d(g_hat_asu) * RHO_BULK, 0.0)
+        if need_cond_pass:
+            # G1: Pass actual rendered B_eff_asu in aux['B_tot_asu'] and B_anchor_asu=None so condensation
+            # sharpens stiff 3D basins to their Hessian width capped at Stage-I B_eff_asu (never 43 A^2).
+            aux["B_tot_asu"] = B_eff_asu
+            aux["pdb_alt_hv"] = _extract_pdb_solute_alt_heavy_atoms(target_path, alt=alt)
+            solv_cond_3d, divot_recs, res_bulk_3d = condense_hydration_divots(
+                grid, solv_3d, gO_asu, aux, B_map=B_map, B_anchor_asu=None, return_residual_bulk=True
+            )
+            if divots_pdb_out:
+                write_predicted_divots_pdb(divots_pdb_out, cell, sg, divot_recs)
+            if residual_bulk_out:
+                write_ccp4(residual_bulk_out, res_bulk_3d, cell, sg)
+            if do_condense:
+                solv_3d = solv_cond_3d
         return cell, sg, grid, members, want_3d, cannot_3d, solv_3d
 
     charges = charges_override
@@ -437,8 +532,26 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
 
     shape = tuple(int(k) for k in exact_shape) if exact_shape is not None else choose_sg_grid_shape(cell, sg, grid_spacing)
     grid = ASUGrid(cell, sg, shape, step=1)
-    g_hat_asu, gO_asu = forward_direct(spec, grid, members, wts, theta, B_map=B_map, charges=charges)
+    if need_cond_pass:
+        g_hat_asu, gO_asu, aux = forward_direct(
+            spec, grid, members, wts, theta, B_map=B_map, charges=charges, return_aux=True
+        )
+    else:
+        g_hat_asu, gO_asu = forward_direct(spec, grid, members, wts, theta, B_map=B_map, charges=charges)
+        aux = None
     want_3d = grid.asu_to_full_3d(gO_asu)
     cannot_3d = 1.0 - np.clip(want_3d / 0.5, 0.0, 1.0)
     solv_3d = np.maximum(grid.asu_to_full_3d(g_hat_asu) * RHO_BULK, 0.0)
+    if need_cond_pass:
+        if members_override is None:
+            aux["pdb_alt_hv"] = _extract_pdb_solute_alt_heavy_atoms(target_path, alt=alt)
+        solv_cond_3d, divot_recs, res_bulk_3d = condense_hydration_divots(
+            grid, solv_3d, gO_asu, aux, B_map=B_map, return_residual_bulk=True
+        )
+        if divots_pdb_out:
+            write_predicted_divots_pdb(divots_pdb_out, cell, sg, divot_recs)
+        if residual_bulk_out:
+            write_ccp4(residual_bulk_out, res_bulk_3d, cell, sg)
+        if do_condense:
+            solv_3d = solv_cond_3d
     return cell, sg, grid, members, want_3d, cannot_3d, solv_3d

@@ -1,8 +1,9 @@
 """surfNturf: Differentiable multi-conformer crystal hydration (Surf), conformer reconnection (Turf), 3D water mobility B(x), and X-ray solvent modelling."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from .data import get_pretrained_weights_path, load_bmob_phys_preset
+from .accel import available_backends, backend_info, get_backend, set_backend, use_backend
 from .reconnect import reconnect_pdb_to_conformers, write_member_pdbs
 
 try:
@@ -18,6 +19,8 @@ try:
         N_KNOTS,
         R_CUT,
         OZ_RADII,
+        N_CAGE,
+        N_BINTR,
         TetrahedralNetworkKernels,
         ASUGrid,
         DatasetBundle,
@@ -106,6 +109,11 @@ try:
         AmphiphilicMicelleModel,
         fit_micelle_blind,
     )
+    from .condense import (
+        eval_it92_water_radial,
+        condense_hydration_divots,
+        write_predicted_divots_pdb,
+    )
     from .train import fit_surfnturf_model
 except ImportError:
     # Allow `from surfnturf.reconnect import ...` in pure-stdlib Python environments lacking numpy/scipy/gemmi
@@ -124,9 +132,16 @@ __all__ = [
     "N_KNOTS",
     "R_CUT",
     "OZ_RADII",
+    "N_CAGE",
+    "N_BINTR",
     "B_LEVELS",
     "get_pretrained_weights_path",
     "load_bmob_phys_preset",
+    "available_backends",
+    "backend_info",
+    "get_backend",
+    "set_backend",
+    "use_backend",
     "reconnect_pdb_to_conformers",
     "write_member_pdbs",
     "TetrahedralNetworkKernels",
@@ -205,5 +220,8 @@ __all__ = [
     "detect_transmembrane_belt",
     "AmphiphilicMicelleModel",
     "fit_micelle_blind",
+    "eval_it92_water_radial",
+    "condense_hydration_divots",
+    "write_predicted_divots_pdb",
     "fit_surfnturf_model",
 ]

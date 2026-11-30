@@ -28,13 +28,22 @@ from scipy.spatial import cKDTree
 from scipy.special import expit
 
 from .field import (
-    ASUGrid, WaterFieldSpec, DatasetBundle, RHO_BULK,
+    ASUGrid, WaterFieldSpec, DatasetBundle, RHO_BULK, N_CAGE,
     R_MIN, DR, N_KNOTS, R_CUT, RH_MIN, DRH, N_HKNOTS, RH_CUT, ACCEPTOR_TYPES,
     _COMPACT_IONS, _LARGE_POLAR_IONS, _DEFAULT_CLASS_Q, _bspline_weights, _validate_ensemble_mode,
     _gemmi_chain_icode, _compute_epol_additive_terms, _epol_features_from_additive,
-    softplus, classify_conformer_atoms, compute_pmf_density_with_pullback,
+    _compute_cage_and_pin_additive, _cage_and_pin_from_additive, _reduce_pin_and_near_asu,
+    eval_bintr_asu_and_pullback, softplus, classify_conformer_atoms, compute_pmf_density_with_pullback,
     solv_to_fpart, fpart_grad_to_asu, fit_kmask_per_bin,
     smoothness_penalty_and_grad, param_bounds
+)
+from .accel import (
+    get_backend,
+    accel_eval_pmf_tensors,
+    accel_eval_sol_hb,
+    accel_eval_mobility,
+    accel_smooth_asu,
+    accel_multib_render_and_pullback,
 )
 from .reconnect import reconnect_pdb_to_conformers
 
@@ -97,8 +106,9 @@ def classify_conformer_atoms_with_bfac(atoms_list, two_type_heavy_only=False, us
 
 
 def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
-                            alt='all', use_lp=False, return_charges=False, complete_h=True):
-    """Load conformers with per-atom B_iso: returns `(members, bisos, weights[, charges])`."""
+                            alt='all', use_lp=False, return_charges=False, complete_h=True,
+                            return_raw_conformers=False):
+    """Load conformers with per-atom B_iso: returns `(members, bisos, weights[, charges][, completed_confs])`."""
     from .hydrogens import complete_conformer_hydrogens
     mode = _validate_ensemble_mode(mode)
     use_lp_eff = bool(use_lp) and (not two_type_heavy_only)
@@ -106,9 +116,12 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
     def _finish(raw_lists, wts):
         members, bisos = [], []
         charges = [] if return_charges else None
+        completed_confs = [] if return_raw_conformers else None
         for al in raw_lists:
             if complete_h and not two_type_heavy_only:
                 al = complete_conformer_hydrogens(al)
+            if return_raw_conformers:
+                completed_confs.append(al)
             if return_charges:
                 x, t, bi, q = classify_conformer_atoms_with_bfac(
                     al, two_type_heavy_only=two_type_heavy_only, use_lp=use_lp_eff, return_charges=True
@@ -122,9 +135,12 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
                 )
                 members.append((x, t))
                 bisos.append(bi)
+        out = [members, bisos, wts]
         if return_charges:
-            return members, bisos, wts, charges
-        return members, bisos, wts
+            out.append(charges)
+        if return_raw_conformers:
+            out.append(completed_confs)
+        return tuple(out)
 
     if os.path.isdir(path_or_dir):
         files = sorted(glob.glob(os.path.join(path_or_dir, 'm*.pdb')))
@@ -385,7 +401,8 @@ def build_mobility_features(grid: ASUGrid, members, members_biso, two_type_heavy
     M = len(members)
     n_asu = grid.n_asu
     pts = grid.asu_xyz
-    tree_grid = cKDTree(pts)
+    bk = get_backend()
+    tree_grid = cKDTree(pts) if bk == 'python' else None
 
     d_min = np.full((M, n_asu), 15.0, dtype=np.float64)
     B_prot = np.zeros((M, n_asu), dtype=np.float64)
@@ -412,6 +429,15 @@ def build_mobility_features(grid: ASUGrid, members, members_biso, two_type_heavy
             continue
         Sb = hv_b[Si]
         Spol = hv_pol[Si]
+        if bk != 'python':
+            dm_m, bp_m, btb_m, nt_m = accel_eval_mobility(
+                grid, SX, Sb, Spol.astype(np.int32), mean_b, bk
+            )
+            d_min[m] = dm_m
+            B_prot[m] = bp_m
+            B_prot_tb32[m] = btb_m
+            N_tether[m] = nt_m
+            continue
         tree = cKDTree(SX)
 
         d_nearest, idx_nearest = tree.query(pts)
@@ -454,7 +480,8 @@ class SlimDatasetBundle:
     """Memory-efficient DatasetBundle keeping Phi_O / Phi_H in float32 (3x lower RAM on large ASU grids)."""
 
     def __init__(self, name, grid: ASUGrid, B_map, Phi_O, Phi_H=None, steric_H=None,
-                 member_weights=None, F_hbsol=None, E_feats=None):
+                 member_weights=None, F_hbsol=None, E_feats=None,
+                 Cage_feats=None, T_pin_asu=None, P_near_asu=None):
         self.name = name
         self.grid = grid
         self.B_map = float(B_map)
@@ -473,13 +500,19 @@ class SlimDatasetBundle:
         self.F_hbsol = F_hbsol
         self.E_feats_2d = (np.ascontiguousarray(E_feats, dtype=np.float64).reshape(self.M * grid.n_asu, 3)
                            if E_feats is not None else None)
+        self.Cage_feats_2d = (np.ascontiguousarray(Cage_feats, dtype=np.float64).reshape(self.M * grid.n_asu, N_CAGE)
+                              if Cage_feats is not None else None)
+        self.T_pin_asu = np.ascontiguousarray(T_pin_asu, dtype=np.float64) if T_pin_asu is not None else None
+        self.P_near_asu = np.ascontiguousarray(P_near_asu, dtype=np.float64) if P_near_asu is not None else None
+        self.B_intr_asu = None
         self.Phi_O_flat = None
         self.Phi_H_flat = None
 
 
 def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=None, include_hpol=True,
                                 include_tet_oz=False, include_epol=False, charges=None,
-                                member_weights=None, return_extra=False, max_workers=8):
+                                member_weights=None, return_extra=False, max_workers=8,
+                                include_cage=False, include_bintr=False):
     """Build `(Phi_O, Phi_H, steric_H, MobilityFeatures[, extra])` ~50x faster via `cKDTree(asu_xyz)`."""
     M = len(members)
     if n_types is None:
@@ -490,12 +523,17 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
     n_feat = int(n_types) * N_KNOTS
     nhf = len(ACCEPTOR_TYPES) * N_HKNOTS
     two_type = (int(n_types) == 2)
+    need_cp = bool(include_cage or include_bintr)
     vox_vol = float(grid.cell.volume) / float(grid.nvox)
 
     Phi_O = np.zeros((M, n_asu, n_feat), dtype=np.float32)
     Phi_H = np.zeros((M, n_asu, nhf), dtype=np.float32) if include_hpol else None
     steric_H = np.ones((M, n_asu), dtype=np.float32) if include_hpol else None
     E_feats = np.zeros((M, n_asu, 3), dtype=np.float32) if include_epol else None
+    Cage_feats = np.zeros((M, n_asu, N_CAGE), dtype=np.float32) if include_cage else None
+    tpin_m = np.zeros((M, n_asu), dtype=np.float64) if include_bintr else None
+    pnear_m = np.zeros((M, n_asu), dtype=np.float64) if include_bintr else None
+    gcore_m = np.ones((M, n_asu), dtype=np.float64) if include_bintr else None
     sol_hb_m = np.zeros((M, n_asu), dtype=np.float64) if include_tet_oz else None
 
     d_min = np.full((M, n_asu), 15.0, dtype=np.float64)
@@ -503,7 +541,8 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
     B_prot_tb32 = np.zeros((M, n_asu), dtype=np.float64)
     N_tether = np.zeros((M, n_asu), dtype=np.float64)
 
-    tree_pts = cKDTree(pts)
+    bk = get_backend()
+    tree_pts = cKDTree(pts) if bk == 'python' else None
 
     def _work_one(m):
         xyz, typ = members[m]
@@ -517,50 +556,69 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
         SX, Si = grid.sym_expand(xyz_use, cutoff_A=R_CUT, dedup_self=True)
         St = typ_use[Si]
         Sb = biso_use[Si]
-        nb_a = tree_pts.query_ball_point(SX, R_CUT) if len(SX) else []
-        lens = np.array([len(x) for x in nb_a], dtype=np.int32) if len(SX) else np.zeros(0, dtype=np.int32)
-        if lens.sum() > 0:
-            ai = np.repeat(np.arange(len(SX), dtype=np.int32), lens)
-            pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_a if len(x)])
-            d = np.linalg.norm(pts[pi] - SX[ai], axis=1)
-            ti = St[ai]
-
-            buf = np.zeros(n_asu * n_feat, dtype=np.float64)
-            for kk, bw in _bspline_weights(d, R_MIN, DR, N_KNOTS):
-                valid = kk < N_KNOTS
-                if np.any(valid):
-                    flat_col = ti[valid] * N_KNOTS + kk[valid]
-                    flat_idx = pi[valid].astype(np.int64) * n_feat + flat_col
-                    buf += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * n_feat)
-            Phi_O[m] = buf.reshape(n_asu, n_feat).astype(np.float32)
-
-            if include_hpol:
-                real_m = np.ones_like(ti, dtype=bool) if two_type else (ti < 10)
-                if np.any(real_m):
-                    pr, dr, tr = pi[real_m], d[real_m], ti[real_m]
-                    is_h_atom = np.zeros_like(tr, dtype=bool) if two_type else ((tr == 4) | (tr == 5) | (tr == 8))
-                    r_clash = np.where(is_h_atom, 1.25, 1.55)
-                    close = dr < (r_clash + 0.80)
-                    if np.any(close):
-                        l_excl = -np.logaddexp(0.0, -(dr[close] - r_clash[close]) / 0.12)
-                        steric_H[m] = np.exp(np.bincount(pr[close], weights=l_excl, minlength=n_asu)).astype(np.float32)
-
-                    acc_mask = ((tr == 0) if two_type else ((tr == 0) | (tr == 1) | (tr == 2))) & (dr < RH_CUT)
-                    if np.any(acc_mask):
-                        pi_a, d_a, ti_a = pr[acc_mask], dr[acc_mask], tr[acc_mask]
-                        buf_h = np.zeros(n_asu * nhf, dtype=np.float64)
-                        for kk, bw in _bspline_weights(d_a, RH_MIN, DRH, N_HKNOTS):
-                            valid = kk < N_HKNOTS
-                            if np.any(valid):
-                                flat_col = ti_a[valid] * N_HKNOTS + kk[valid]
-                                flat_idx = pi_a[valid].astype(np.int64) * nhf + flat_col
-                                buf_h += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * nhf)
-                        Phi_H[m] = buf_h.reshape(n_asu, nhf).astype(np.float32)
+        if bk != 'python':
+            if len(SX) > 0:
+                po_m, ph_m, sh_m = accel_eval_pmf_tensors(grid, SX, St, int(n_types), bool(include_hpol), bk)
+                Phi_O[m] = po_m
+                if include_hpol:
+                    Phi_H[m] = ph_m
+                    steric_H[m] = sh_m
+            pi = ai = d = ti = None
         else:
-            pi = np.zeros(0, dtype=np.int32)
-            ai = np.zeros(0, dtype=np.int32)
-            d = np.zeros(0, dtype=np.float64)
-            ti = np.zeros(0, dtype=np.int32)
+            nb_a = tree_pts.query_ball_point(SX, R_CUT) if len(SX) else []
+            lens = np.array([len(x) for x in nb_a], dtype=np.int32) if len(SX) else np.zeros(0, dtype=np.int32)
+            if lens.sum() > 0:
+                ai = np.repeat(np.arange(len(SX), dtype=np.int32), lens)
+                pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_a if len(x)])
+                d = np.linalg.norm(pts[pi] - SX[ai], axis=1)
+                ti = St[ai]
+
+                buf = np.zeros(n_asu * n_feat, dtype=np.float64)
+                for kk, bw in _bspline_weights(d, R_MIN, DR, N_KNOTS):
+                    valid = kk < N_KNOTS
+                    if np.any(valid):
+                        flat_col = ti[valid] * N_KNOTS + kk[valid]
+                        flat_idx = pi[valid].astype(np.int64) * n_feat + flat_col
+                        buf += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * n_feat)
+                Phi_O[m] = buf.reshape(n_asu, n_feat).astype(np.float32)
+
+                if include_hpol:
+                    real_m = np.ones_like(ti, dtype=bool) if two_type else (ti < 10)
+                    if np.any(real_m):
+                        pr, dr, tr = pi[real_m], d[real_m], ti[real_m]
+                        is_h_atom = np.zeros_like(tr, dtype=bool) if two_type else ((tr == 4) | (tr == 5) | (tr == 8))
+                        r_clash = np.where(is_h_atom, 1.25, 1.55)
+                        close = dr < (r_clash + 0.80)
+                        if np.any(close):
+                            l_excl = -np.logaddexp(0.0, -(dr[close] - r_clash[close]) / 0.12)
+                            steric_H[m] = np.exp(np.bincount(pr[close], weights=l_excl, minlength=n_asu)).astype(np.float32)
+
+                        acc_mask = ((tr == 0) if two_type else ((tr == 0) | (tr == 1) | (tr == 2))) & (dr < RH_CUT)
+                        if np.any(acc_mask):
+                            pi_a, d_a, ti_a = pr[acc_mask], dr[acc_mask], tr[acc_mask]
+                            buf_h = np.zeros(n_asu * nhf, dtype=np.float64)
+                            for kk, bw in _bspline_weights(d_a, RH_MIN, DRH, N_HKNOTS):
+                                valid = kk < N_HKNOTS
+                                if np.any(valid):
+                                    flat_col = ti_a[valid] * N_HKNOTS + kk[valid]
+                                    flat_idx = pi_a[valid].astype(np.int64) * nhf + flat_col
+                                    buf_h += np.bincount(flat_idx, weights=bw[valid], minlength=n_asu * nhf)
+                            Phi_H[m] = buf_h.reshape(n_asu, nhf).astype(np.float32)
+            else:
+                pi = np.zeros(0, dtype=np.int32)
+                ai = np.zeros(0, dtype=np.int32)
+                d = np.zeros(0, dtype=np.float64)
+                ti = np.zeros(0, dtype=np.int32)
+
+        if need_cp:
+            add_cp = _compute_cage_and_pin_additive(grid, tree_pts, xyz_use, typ_use, two_type=two_type)
+            cf_m, tp_m, pn_m, gc_m = _cage_and_pin_from_additive(add_cp)
+            if include_cage:
+                Cage_feats[m] = cf_m.astype(np.float32)
+            if include_bintr:
+                tpin_m[m] = tp_m
+                pnear_m[m] = pn_m
+                gcore_m[m] = gc_m
 
         real_atoms = np.ones(len(typ), dtype=bool) if two_type else (typ < 10)
         xyz_r = xyz[real_atoms]
@@ -571,15 +629,18 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
             if np.any(pol_hv):
                 SP, _ = grid.sym_expand(xyz_r[pol_hv], cutoff_A=1.8, dedup_self=True)
                 if len(SP) > 0:
-                    nb_p = tree_pts.query_ball_point(SP, 1.5)
-                    lp = np.array([len(x) for x in nb_p], dtype=np.int32)
-                    if lp.sum() > 0:
-                        ap = np.repeat(np.arange(len(SP), dtype=np.int32), lp)
-                        pp = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_p if len(x)])
-                        dp = np.linalg.norm(pts[pp] - SP[ap], axis=1)
-                        sig_b = 0.40
-                        norm_vox = vox_vol / ((2.0 * math.pi * sig_b * sig_b) ** 1.5)
-                        sol_hb_m[m] = np.bincount(pp, weights=norm_vox * np.exp(-0.5 * (dp / sig_b) ** 2), minlength=n_asu)
+                    if bk != 'python':
+                        sol_hb_m[m] = accel_eval_sol_hb(grid, SP, vox_vol, bk)
+                    else:
+                        nb_p = tree_pts.query_ball_point(SP, 1.5)
+                        lp = np.array([len(x) for x in nb_p], dtype=np.int32)
+                        if lp.sum() > 0:
+                            ap = np.repeat(np.arange(len(SP), dtype=np.int32), lp)
+                            pp = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_p if len(x)])
+                            dp = np.linalg.norm(pts[pp] - SP[ap], axis=1)
+                            sig_b = 0.40
+                            norm_vox = vox_vol / ((2.0 * math.pi * sig_b * sig_b) ** 1.5)
+                            sol_hb_m[m] = np.bincount(pp, weights=norm_vox * np.exp(-0.5 * (dp / sig_b) ** 2), minlength=n_asu)
 
         if include_epol and len(xyz_r) > 0:
             if charges is not None and charges[m] is not None and len(charges[m]) >= len(typ):
@@ -593,15 +654,14 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
 
         if two_type:
             hv_atom = np.ones(len(typ_use), dtype=bool)
-            hv_pair = d <= 5.2
-            pol_pair = (ti == 0)
+            pol_atom = (typ_use == 0)
         else:
             hv_atom = (typ_use < 10) & (typ_use != 4) & (typ_use != 5) & (typ_use != 8)
-            hv_pair = (ti < 10) & (ti != 4) & (ti != 5) & (ti != 8) & (d <= 5.2)
-            pol_pair = (ti == 0) | (ti == 1) | (ti == 2) | (ti == 3)
+            pol_atom = (typ_use == 0) | (typ_use == 1) | (typ_use == 2) | (typ_use == 3)
 
         hv_xyz = xyz_use[hv_atom]
         hv_b = biso_use[hv_atom]
+        hv_pol = pol_atom[hv_atom]
         SX_hv, Si_hv = grid.sym_expand(hv_xyz, cutoff_A=5.3, dedup_self=True)
         if len(SX_hv) == 0:
             mean_b = float(np.mean(hv_b)) if len(hv_b) else 12.0
@@ -609,6 +669,24 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
             B_prot_tb32[m] = mean_b
             return
         Sb_hv = hv_b[Si_hv]
+        if bk != 'python':
+            mean_b = float(np.mean(hv_b)) if len(hv_b) else 12.0
+            dm_m, bp_m, btb_m, nt_m = accel_eval_mobility(
+                grid, SX_hv, Sb_hv, hv_pol[Si_hv].astype(np.int32), mean_b, bk
+            )
+            d_min[m] = dm_m
+            B_prot[m] = bp_m
+            B_prot_tb32[m] = btb_m
+            N_tether[m] = nt_m
+            return
+
+        if two_type:
+            hv_pair = d <= 5.2
+            pol_pair = (ti == 0)
+        else:
+            hv_pair = (ti < 10) & (ti != 4) & (ti != 5) & (ti != 8) & (d <= 5.2)
+            pol_pair = (ti == 0) | (ti == 1) | (ti == 2) | (ti == 3)
+
         d_nearest, idx_nearest = cKDTree(SX_hv).query(pts)
         d_min[m] = d_nearest
         b_nearest = Sb_hv[idx_nearest]
@@ -638,17 +716,30 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
             B_prot[m] = b_nearest
             B_prot_tb32[m] = b_nearest
 
-    with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), M))) as ex:
-        list(ex.map(_work_one, range(M)))
+    if bk != 'python' or M == 1 or max_workers <= 1:
+        for m in range(M):
+            _work_one(m)
+    else:
+        with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), M))) as ex:
+            list(ex.map(_work_one, range(M)))
 
     mob_feat = MobilityFeatures(d_min, B_prot, B_prot_tb32, N_tether)
-    if not return_extra and not include_tet_oz and not include_epol:
+    if not return_extra and not include_tet_oz and not include_epol and not need_cp:
         return Phi_O, Phi_H, steric_H, mob_feat
 
     mw = np.asarray(member_weights if member_weights is not None else np.full(M, 1.0 / max(M, 1)), dtype=np.float64)
     mw = mw / mw.sum()
     F_hbsol = np.fft.rfftn(grid.asu_to_full_3d(mw @ sol_hb_m), axes=(0, 1, 2)) if include_tet_oz else None
-    return Phi_O, Phi_H, steric_H, mob_feat, {'F_hbsol': F_hbsol, 'E_feats': E_feats}
+    T_pin_asu, P_near_asu = (
+        _reduce_pin_and_near_asu(tpin_m, pnear_m, gcore_m, mw) if include_bintr else (None, None)
+    )
+    return Phi_O, Phi_H, steric_H, mob_feat, {
+        'F_hbsol': F_hbsol,
+        'E_feats': E_feats,
+        'Cage_feats': Cage_feats,
+        'T_pin_asu': T_pin_asu,
+        'P_near_asu': P_near_asu,
+    }
 
 
 class PhysicalBMobSpec:
@@ -734,14 +825,19 @@ class SpatialSmoother3D:
         if self.fwhm_A > 0.0:
             sigma = self.fwhm_A / (2.0 * np.sqrt(2.0 * np.log(2.0)))
             B_smooth = 8.0 * (np.pi ** 2) * (sigma ** 2)
+            self.B_smooth = float(B_smooth)
             self.G_k = np.exp(-B_smooth * grid.stol2)
         else:
+            self.B_smooth = 0.0
             self.G_k = None
 
     def forward(self, eta_asu):
         eta_asu = np.asarray(eta_asu, dtype=np.float64)
         if self.G_k is None:
             return eta_asu.copy()
+        bk = get_backend()
+        if bk != 'python':
+            return accel_smooth_asu(self.grid, eta_asu, self.B_smooth, False, self.fft_workers, bk)
         x_3d = self.grid.asu_to_full_3d(eta_asu)
         y_3d = sp_fft.irfftn(self.G_k * sp_fft.rfftn(x_3d, axes=(0, 1, 2), workers=self.fft_workers),
                              s=self.grid.shape, axes=(0, 1, 2), workers=self.fft_workers)
@@ -751,6 +847,9 @@ class SpatialSmoother3D:
         dL_ddz_asu = np.asarray(dL_ddz_asu, dtype=np.float64)
         if self.G_k is None:
             return dL_ddz_asu.copy()
+        bk = get_backend()
+        if bk != 'python':
+            return accel_smooth_asu(self.grid, dL_ddz_asu, self.B_smooth, True, self.fft_workers, bk)
         u_3d = self.grid.asu_to_full_3d(dL_ddz_asu / self.grid.orbit_mult)
         v_3d = sp_fft.irfftn(self.G_k * sp_fft.rfftn(u_3d, axes=(0, 1, 2), workers=self.fft_workers),
                              s=self.grid.shape, axes=(0, 1, 2), workers=self.fft_workers)
@@ -777,7 +876,13 @@ class MultiBRenderer:
         dz_draw = expit(BETA_CLIP * (z_raw - Z_CLIP_LO)) - expit(BETA_CLIP * (z_raw - Z_CLIP_HI))
         return z, dz_draw
 
-    def render_and_pullback(self, gO_m, gH_m, mw, z_raw_m, scale_k=1.0, compute_grad=True):
+    def render_and_pullback(self, gO_m, gH_m, mw, z_raw_m, scale_k=1.0, compute_grad=True,
+                            b_intr_asu=None, return_grad_bintr: bool = False):
+        bk = get_backend()
+        if bk != 'python':
+            return accel_multib_render_and_pullback(
+                self, gO_m, gH_m, mw, z_raw_m, scale_k, compute_grad, b_intr_asu, return_grad_bintr, bk
+            )
         grid = self.grid
         M, n_asu = gO_m.shape
         K = self.K
@@ -796,7 +901,16 @@ class MultiBRenderer:
             mw_eff = mw
             M_eff = M
 
-        z, dz_draw = self._softclip_z(z_raw_m)
+        if b_intr_asu is not None:
+            b_ext = np.exp(np.clip(np.asarray(z_raw_m, dtype=np.float64), -30.0, 20.0))
+            b_intr_row = np.maximum(np.asarray(b_intr_asu, dtype=np.float64), 0.0)[None, :]
+            b_tot = np.maximum(b_ext + b_intr_row, 1e-12)
+            z_eff_raw = np.log(b_tot)
+        else:
+            b_ext = b_tot = None
+            z_eff_raw = z_raw_m
+
+        z, dz_draw = self._softclip_z(z_eff_raw)
         s = (z - Z0_BASIS) / DZ_BASIS
         i = np.clip(np.floor(s).astype(np.int32), 1, K - 3)
         f = s - i
@@ -902,12 +1016,22 @@ class MultiBRenderer:
                     dz_0 = dz_0 + mw_gH[0] * (dwm1[0] * vh0 + dw0[0] * vh1 + dw1[0] * vh2 + dw2[0] * vh3)
                 else:
                     dH_0 = None
-                dL_dz_raw = dz_0[None, :] * dz_draw
+                dL_dz_eff_raw = dz_0[None, :] * dz_draw
+                if b_intr_asu is not None:
+                    dL_dz_raw = dL_dz_eff_raw * (b_ext / b_tot)
+                    dL_dBintr = np.sum(dL_dz_eff_raw / b_tot, axis=0)
+                else:
+                    dL_dz_raw = dL_dz_eff_raw
+                    dL_dBintr = np.zeros(n_asu, dtype=np.float64)
                 if collapse_m:
                     dL_dgO_m = np.outer(mw, dO_0)
                     dL_dgH_m = np.outer(mw, dH_0) if use_hpol else None
-                    return dL_dgO_m, dL_dgH_m, dL_dz_raw, dL_dlogk
-                return (mw_col * dO_0[None, :]), ((mw_col * dH_0[None, :]) if use_hpol else None), dL_dz_raw, dL_dlogk
+                else:
+                    dL_dgO_m = mw_col * dO_0[None, :]
+                    dL_dgH_m = (mw_col * dH_0[None, :]) if use_hpol else None
+                if return_grad_bintr:
+                    return dL_dgO_m, dL_dgH_m, dL_dz_raw, dL_dlogk, dL_dBintr
+                return dL_dgO_m, dL_dgH_m, dL_dz_raw, dL_dlogk
 
             dL_duO_flat = dL_duO_asu.ravel()
             dL_duH_flat = dL_duH_asu.ravel() if use_hpol else None
@@ -927,7 +1051,15 @@ class MultiBRenderer:
                     dL_dgH_m += mw_col * wr * vH
                     dL_dz += mw_gH * dwr * vH
 
-            dL_dz_raw = dL_dz * dz_draw
+            dL_dz_eff_raw = dL_dz * dz_draw
+            if b_intr_asu is not None:
+                dL_dz_raw = dL_dz_eff_raw * (b_ext / b_tot)
+                dL_dBintr = np.sum(dL_dz_eff_raw / b_tot, axis=0)
+            else:
+                dL_dz_raw = dL_dz_eff_raw
+                dL_dBintr = np.zeros(n_asu, dtype=np.float64)
+            if return_grad_bintr:
+                return dL_dgO_m, dL_dgH_m, dL_dz_raw, dL_dlogk, dL_dBintr
             return dL_dgO_m, dL_dgH_m, dL_dz_raw, dL_dlogk
 
         return g_hat, B_eff_asu, pullback
@@ -1449,10 +1581,21 @@ def multiB_fpart_loss_and_grad(
     if cached_pmf is not None:
         gO_m_raw, gH_m_raw, scale_k = cached_pmf
         pb_theta = None
+        pb_bintr_psi = None
+        b_intr_use = getattr(ds, 'B_intr_asu', None)
     else:
         gO_m_raw, gH_m_raw, scale_k, pb_theta = compute_pmf_density_with_pullback(
             spec, ds, theta, ds_index=0, need_grad=need_theta_grad, use_f32_blas=use_f32_blas
         )
+        if spec is not None and spec.use_bintr:
+            _, _, _, _, _, _, _, psi_bintr_cur, _ = spec.unpack_ext(theta)
+            b_intr_use, pb_bintr_psi = eval_bintr_asu_and_pullback(
+                grid.n_asu, getattr(ds, 'T_pin_asu', None), getattr(ds, 'P_near_asu', None),
+                psi_bintr_cur, warn_missing=True,
+            )
+        else:
+            pb_bintr_psi = None
+            b_intr_use = getattr(ds, 'B_intr_asu', None)
 
     if displace_mode == 'pre' and keep_asu is not None:
         gO_m = gO_m_raw * keep_asu[None, :]
@@ -1461,8 +1604,10 @@ def multiB_fpart_loss_and_grad(
         gO_m = gO_m_raw
         gH_m = gH_m_raw
 
+    need_bintr_grad = bool(need_theta_grad and pb_bintr_psi is not None)
     g_hat, B_eff_asu, pb_render = renderer.render_and_pullback(
-        gO_m, gH_m, ds.mw, z_raw_m, scale_k=scale_k, compute_grad=compute_grad
+        gO_m, gH_m, ds.mw, z_raw_m, scale_k=scale_k, compute_grad=compute_grad,
+        b_intr_asu=b_intr_use, return_grad_bintr=need_bintr_grad,
     )
 
     if displace_mode == 'post' and keep_asu is not None:
@@ -1500,7 +1645,11 @@ def multiB_fpart_loss_and_grad(
         dL_dg_eff = dL_dg_eff + (float(lam_f000) * dm_f000 * (RHO_BULK / ref_eA3)) * w_cell * act_pos
     dL_dghat = (dL_dg_eff * keep_asu) if (displace_mode == 'post' and keep_asu is not None) else dL_dg_eff
 
-    dL_dgO_m, dL_dgH_m, dL_dz_raw_m, dL_dlogk = pb_render(dL_dghat)
+    if need_bintr_grad:
+        dL_dgO_m, dL_dgH_m, dL_dz_raw_m, dL_dlogk, dL_dBintr = pb_render(dL_dghat)
+    else:
+        dL_dgO_m, dL_dgH_m, dL_dz_raw_m, dL_dlogk = pb_render(dL_dghat)
+        dL_dBintr = None
 
     grad_theta = None
     if need_theta_grad and pb_theta is not None:
@@ -1511,6 +1660,12 @@ def multiB_fpart_loss_and_grad(
             dL_dgO_raw = dL_dgO_m
             dL_dgH_raw = dL_dgH_m
         grad_theta = pb_theta(dL_dgO_raw, dL_dgH_raw, dL_dlogk)
+        if need_bintr_grad and dL_dBintr is not None:
+            i_bi = (
+                spec.n_pmf + spec.n_alpha + spec.n_oz + spec.n_tet
+                + spec.n_epol + spec.n_hpol + spec.n_cage
+            )
+            grad_theta[i_bi:i_bi + spec.n_bintr] = pb_bintr_psi(dL_dBintr)
 
     return {
         'loss': loss,
@@ -1536,16 +1691,19 @@ def fit_uniform_B_on_work(renderer, target, ds, cached_pmf, displace_mode='none'
         )
         return out['loss'], np.array([float(np.sum(out['grad_z_raw_m']))], dtype=np.float64)
 
+    has_bintr = getattr(ds, 'B_intr_asu', None) is not None
+    b_lo = 0.65 if has_bintr else 1.6
+    b_grid = (0.65, 1.25, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0) if has_bintr else (2.5, 5.0, 10.0, 20.0, 40.0, 80.0)
     best_z = np.log(5.0)
     best_l = np.inf
-    for b_try in (2.5, 5.0, 10.0, 20.0, 40.0, 80.0):
+    for b_try in b_grid:
         l_try, _ = obj([np.log(b_try)])
         if l_try < best_l:
             best_l = l_try
             best_z = np.log(b_try)
 
     res = minimize(obj, np.array([best_z]), method='L-BFGS-B', jac=True,
-                   bounds=[(np.log(1.6), np.log(999.0))], options={'maxiter': int(maxiter), 'ftol': 1e-10})
+                   bounds=[(np.log(b_lo), np.log(999.0))], options={'maxiter': int(maxiter), 'ftol': 1e-10})
     z_opt = float(res.x[0])
     out = multiB_fpart_loss_and_grad(
         renderer, target, ds, np.full((1, ds.grid.n_asu), z_opt), cached_pmf=cached_pmf,
@@ -1677,11 +1835,20 @@ def fit_joint_pmf_and_bmob_on_work(renderer, target, ds, spec, theta_init, mob_f
     cached_new = (gO_new, gH_new, sk_new)
     z_p_opt, _, _ = phys_spec.forward_with_pullback(mob_feat, ps_opt)
 
-    sp_maxiter = max(2, int(maxiter))
-    out = fit_spatial_bmob_on_work(
-        renderer, target, ds, z_p_opt, cached_new, fwhm_A=fwhm_eff, lam_z=lam_eff,
-        displace_mode=displace_mode, keep_asu=keep_asu, kmask_mode=kmask_mode, maxiter=sp_maxiter, eta_init=eta_init
-    )
+    prev_bintr = getattr(ds, 'B_intr_asu', None)
+    if spec.use_bintr:
+        _, _, _, _, _, _, _, psi_bi_opt, _ = spec.unpack_ext(th_opt)
+        ds.B_intr_asu, _ = eval_bintr_asu_and_pullback(
+            grid.n_asu, getattr(ds, 'T_pin_asu', None), getattr(ds, 'P_near_asu', None), psi_bi_opt
+        )
+    try:
+        sp_maxiter = max(2, int(maxiter))
+        out = fit_spatial_bmob_on_work(
+            renderer, target, ds, z_p_opt, cached_new, fwhm_A=fwhm_eff, lam_z=lam_eff,
+            displace_mode=displace_mode, keep_asu=keep_asu, kmask_mode=kmask_mode, maxiter=sp_maxiter, eta_init=eta_init
+        )
+    finally:
+        ds.B_intr_asu = prev_bintr
     out['theta'] = th_opt
     out['psi'] = ps_opt
     out['phys_params'] = phys_spec.unpack_physical(ps_opt)

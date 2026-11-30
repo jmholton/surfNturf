@@ -1,0 +1,146 @@
+# Extension patch on top of `phenix_user_solvent` adding `fix_k_mask` (e.g. `1.0`)
+# so `phenix.refine` holds `K_MASK === 1.000` across all reflections while keeping
+# `mode=fast` per-bin `k_isotropic(s)` and `k_anisotropic(h)` scaling active.
+#
+# Note: `surfnturf refine` and `phenix.python -m surfnturf.phenix_k1` apply this
+# exact logic dynamically in memory without modifying `/programs/phenix-*` on disk.
+
+--- phenix/refinement/__init__.params
++++ phenix/refinement/__init__.params
+@@ -51,6 +51,24 @@
+     phases_label = PHIPART
+       .type = str
+       .short_caption = Phase column label
+       .help = Column label for phases (in degrees) in the bulk solvent \
+               MTZ file.
++    fix_k_mask = None
++      .type = float
++      .short_caption = Fixed bulk-solvent k_mask scale
++      .help = When set (e.g. 1.0) alongside file_name, locks k_mask identically \
++              to fix_k_mask across all reflections while retaining mode=fast \
++              per-bin k_isotropic(s) and k_anisotropic(h) overall scaling.
++    low_res_k_iso_d_cut = 6.0
++      .type = float
++      .help = Tie per-bin k_isotropic in bins with d_mean > low_res_k_iso_d_cut (A) \
++              to the smooth Wilson k_isotropic_exp curve anchored at d <= d_cut.
++    disable_f_part1 = True
++      .type = bool
++      .help = Disable update_f_part1 negative-blob patching when fix_k_mask is active.
++    suppress_adp_back_trace = True
++      .type = bool
++      .help = Suppress overall isotropic ADP back-trace when fix_k_mask is active.
+   }
+   }
+--- phenix/programs/phenix_refine.py
++++ phenix/programs/phenix_refine.py
+@@ -38,6 +38,8 @@
+ def _inject_user_bulk_solvent(fmodel, params, log):
+-  if params.file_name is None:
++  if params is None or params.file_name is None:
++    # Never lock Phenix's internal flat 0/1 mask when no user solvent MTZ is supplied (P1).
+     return
+@@ -57,7 +59,23 @@
+   for i_fobs, i_user in match.pairs():
+     zero_data[i_fobs] = f_complex.data()[i_user]
+   f_mask = f_obs.array(data=zero_data)
+-  fmodel.set_user_f_masks([f_mask])
++  if params.fix_k_mask is not None:
++    f_mask._surfnturf_fix_k_mask = float(params.fix_k_mask)
++    f_mask._surfnturf_low_res_d_cut = float(params.low_res_k_iso_d_cut or 0.0)
++  fmodel.set_user_f_masks(
++    [f_mask],
++    fix_k_mask=params.fix_k_mask,
++    low_res_d_cut=float(params.low_res_k_iso_d_cut or 0.0),
++    suppress_adp_back_trace=bool(params.suppress_adp_back_trace),
++    disable_f_part1=bool(params.disable_f_part1))
+   print("Using user-supplied bulk solvent map from: %s" % params.file_name,
+     file=log)
+   print("  amplitude column: %s   phase column: %s" % (
+     params.amplitudes_label, params.phases_label), file=log)
++  if params.fix_k_mask is not None:
++    print("  fixed k_mask: %.6f (low_res_k_iso_d_cut=%.2f A)" % (
++      float(params.fix_k_mask), float(params.low_res_k_iso_d_cut or 0.0)), file=log)
+--- mmtbx/f_model/f_model.py
++++ mmtbx/f_model/f_model.py
+@@ -376,6 +376,7 @@
+     self._data_type = data_type
+     self.russ = None
+     self._user_f_masks = None
++    self._user_fix_k_mask = None
+     if(twin_law is not None): target_name = "twin_lsq_f"
+     self.k_sol, self.b_sol, self.b_cart = k_sol, b_sol, b_cart
+@@ -756,8 +757,13 @@
+     result.k_h = self.k_h
+     result.b_h = self.b_h
++    result._user_fix_k_mask = self._user_fix_k_mask
+     if self._user_f_masks is not None:
+-      result._user_f_masks = [fm.select(selection=selection) for fm in self._user_f_masks]
++      result._user_f_masks = []
++      for fm in self._user_f_masks:
++        fms = fm.select(selection=selection)
++        if self._user_fix_k_mask is not None:
++          fms._surfnturf_fix_k_mask = float(self._user_fix_k_mask)
++        result._user_f_masks.append(fms)
+     if(in_place): # XXX USE THIS INSTEAD OF ABOVE
+@@ -774,8 +780,12 @@
+-  def set_user_f_masks(self, f_masks):
++  def set_user_f_masks(self, f_masks, fix_k_mask=None):
+     """Replace the internally computed bulk solvent mask with user-supplied
+     structure factors."""
++    if fix_k_mask is not None:
++      self._user_fix_k_mask = float(fix_k_mask)
++      for fm in f_masks:
++        fm._surfnturf_fix_k_mask = float(fix_k_mask)
+     self._user_f_masks = f_masks
+--- mmtbx/bulk_solvent/f_model_all_scales.py
++++ mmtbx/bulk_solvent/f_model_all_scales.py
+@@ -152,6 +152,10 @@
+   def update_solvent_and_scale_2(self, fast, params, apply_back_trace,
+                                  refine_hd_scattering, log):
+     if(params is None): params = bss.master_params.extract()
++    if(getattr(self, "_user_fix_k_mask", None) is not None):
++      apply_back_trace = False
++      for fm in self.f_masks():
++        fm._surfnturf_fix_k_mask = float(self._user_fix_k_mask)
+     if(self.xray_structure is not None):
+--- mmtbx/bulk_solvent/scaler.py
++++ mmtbx/bulk_solvent/scaler.py
+@@ -132,6 +132,12 @@
+       space_group=point_group,
+       reciprocal_space=True)
++    fm0 = f_mask[0] if isinstance(f_mask, (list, tuple)) and len(f_mask) > 0 else f_mask
++    self._surfnturf_fix_k_mask = getattr(fm0, "_surfnturf_fix_k_mask", None)
+     self.core = mmtbx.arrays.init(f_calc = f_calc, f_masks = f_mask)
+     if(abs(self.core.f_mask()).data().all_eq(0)): self.bulk_solvent=False
++    if(self._surfnturf_fix_k_mask is not None and self.bulk_solvent):
++      self.core = self.core.update(
++        k_masks = flex.double(self.f_obs.size(), float(self._surfnturf_fix_k_mask)))
+@@ -364,6 +370,18 @@
+   def k_mask_grid_search(self, r_start):
++    if(getattr(self, "_surfnturf_fix_k_mask", None) is not None):
++      km_val = float(self._surfnturf_fix_k_mask)
++      km_fixed = flex.double(self.f_obs.size(), km_val)
++      k_iso = self._k_isotropic_as_scale_k1(r_start=r_start, k_mask=km_fixed)
++      r_try = self.try_scale(k_mask=km_fixed, k_isotropic=k_iso)
++      if(r_try <= r_start or self.bss_result.k_isotropic is None):
++        self.core = self.core.update(k_masks=km_fixed, k_isotropic=k_iso)
++        nb = len(self.cores_and_selections)
++        self.bss_result.k_mask_bin_orig = flex.double(nb, km_val)
++        self.bss_result.k_mask_bin_smooth = flex.double(nb, km_val)
++        self.bss_result.k_mask = km_fixed
++        self.bss_result.k_isotropic = k_iso
++      return self.r_factor()
+     if(self.verbose):
+@@ -484,6 +502,15 @@
+   def bulk_solvent_scaling(self, r_start):
++    if(getattr(self, "_surfnturf_fix_k_mask", None) is not None):
++      km_val = float(self._surfnturf_fix_k_mask)
++      km_fixed = flex.double(self.f_obs.size(), km_val)
++      k_iso = self._k_isotropic_as_scale_k1(r_start=r_start, k_mask=km_fixed)
++      r_try = self.try_scale(k_mask=km_fixed, k_isotropic=k_iso)
++      if(r_try < r_start):
++        self.core = self.core.update(k_isotropic=k_iso, k_masks=km_fixed)
++        self.bss_result.k_isotropic = k_iso
++        self.bss_result.k_mask = km_fixed
++      return self.r_factor()
+     if(self.verbose):

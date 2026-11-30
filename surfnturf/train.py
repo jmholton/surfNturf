@@ -1,8 +1,11 @@
-"""General-purpose L-BFGS-B trainer for fitting surfNturf hydration PMF+LP+TetOZ weights to MD solvent maps."""
+"""General-purpose L-BFGS-B trainer for fitting surfNturf hydration PMF+LP+TetOZ+Cage+Bintr weights to MD solvent maps."""
+import math
+import os
 import sys
 import time
 import numpy as np
 import gemmi
+from scipy import fft as sp_fft
 from scipy.optimize import minimize
 
 from .field import (
@@ -61,14 +64,26 @@ def load_ccp4_map_and_grid(map_path: str, step: int = 2):
         return grid, res_arr
 
 
-def _make_voxel_plus_f000_loss(ds: DatasetBundle, loss_mode: str, lam_f000: float, target_mean_eA3=None):
-    """Build exact analytical `(loss, dL_dghat)` combining voxel L2/KL with unit-cell F000 conservation."""
+def _make_voxel_plus_f000_loss(ds: DatasetBundle, loss_mode: str, lam_f000: float,
+                               target_mean_eA3=None, lam_hp: float = 0.0, sigma_hp: float = 1.15):
+    """Build exact analytical `(loss, dL_dghat)` combining voxel L2/KL, unit-cell F000, and zero-DC high-pass contrast."""
+    grid = ds.grid
     w_asu = ds.weights_asu
     inv_w = 1.0 / ds.w_sum
     target = ds.g_asu
-    w_cell = ds.grid.orbit_mult.astype(np.float64) / float(ds.grid.nvox)
+    w_cell = grid.orbit_mult.astype(np.float64) / float(grid.nvox)
     g_mean_targ = (float(target_mean_eA3) / RHO_BULK) if target_mean_eA3 is not None else float(np.dot(w_cell, target))
     lam_f = float(lam_f000)
+    lam_h = float(lam_hp)
+    w_fft = max(1, min(8, int(os.environ.get("OMP_NUM_THREADS", "4"))))
+
+    if lam_h > 0.0:
+        B_hp = 8.0 * (math.pi ** 2) * (float(sigma_hp) ** 2)
+        W_hp = 1.0 - np.exp(-B_hp * grid.stol2)
+        W_hp[0, 0, 0] = 0.0
+        W_hp2 = W_hp * W_hp
+    else:
+        W_hp = W_hp2 = None
 
     def _loss_and_grad(g_hat: np.ndarray):
         if loss_mode == "kl":
@@ -90,6 +105,14 @@ def _make_voxel_plus_f000_loss(ds: DatasetBundle, loss_mode: str, lam_f000: floa
             dm = float(np.dot(w_cell, g_hat)) - g_mean_targ
             loss += 0.5 * lam_f * (dm * dm)
             dL = dL + (lam_f * dm) * w_cell
+
+        if lam_h > 0.0:
+            F_d = sp_fft.rfftn(grid.asu_to_full_3d(g_hat - target), axes=(0, 1, 2), workers=w_fft)
+            r_hp_3d = sp_fft.irfftn(W_hp * F_d, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+            loss += 0.5 * lam_h * float(np.mean(r_hp_3d * r_hp_3d))
+            grad_hp_3d = sp_fft.irfftn(W_hp2 * F_d, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+            dL = dL + (lam_h / float(grid.nvox)) * grid.full_3d_to_asu_grad(grad_hp_3d)
+
         return loss, dL
 
     return _loss_and_grad
@@ -98,16 +121,21 @@ def _make_voxel_plus_f000_loss(ds: DatasetBundle, loss_mode: str, lam_f000: floa
 def fit_surfnturf_model(datasets_spec, loss_mode: str = "l2", n_types: int = 10,
                         use_lp: bool = True, use_tet_oz: bool = True, n_oz_steps: int = None,
                         use_epol: bool = False, use_pauli_cap: bool = True, zero_bulk_offset: bool = True,
-                        use_langmuir: bool = True, use_oz: bool = True, use_hpol: bool = True,
-                        use_blur: bool = True, fit_box_scale: bool = False, lam_f000: float = 0.25,
-                        target_mean_eA3: float = None, step: int = 2, nconf: int = 32,
-                        lam_pmf: float = 2e-3, lam_hpol: float = 2e-3, lam_oz: float = 1e-4,
-                        lam_extra: float = 2e-4, maxiter: int = 220, init_theta=None, out_npz: str = None):
+                        use_cage: bool = False, use_cond_oz: bool = False, oz_phys_bounds: bool = False,
+                        use_bintr: bool = False, use_langmuir: bool = True, use_oz: bool = True,
+                        use_hpol: bool = True, use_blur: bool = True, fit_box_scale: bool = False,
+                        lam_f000: float = 0.25, lam_hp: float = 0.0, sigma_hp: float = 1.15,
+                        target_mean_eA3: float = None,
+                        step: int = 2, nconf: int = 32, lam_pmf: float = 2e-3, lam_hpol: float = 2e-3,
+                        lam_oz: float = 1e-4, lam_extra: float = 2e-4, maxiter: int = 220,
+                        init_theta=None, out_npz: str = None):
     """Fit a surfNturf `WaterFieldSpec` jointly across one or more `(name, map_path, model_path, B_map)` datasets.
 
-    By default (`fit_box_scale=False, zero_bulk_offset=True, lam_f000=0.25`), trains at strict unit chemical scale
-    (`k_solv == 1.000` in e/A^3, never fitting & discarding a box multiplier that inflates hydration shells!) and
-    enforces unit-cell `F000_solv` / Gibbs-excess conservation alongside empty-bulk asymptote `g_O(inf) == 1.000`.
+    Defaults (`fit_box_scale=False, zero_bulk_offset=True, lam_f000=0.25, lam_hp=0.0, sigma_hp=1.15`) train at strict
+    unit chemical scale (`k_solv == 1.000` in e/A^3), enforcing unit-cell `F000_solv` conservation and empty-bulk
+    asymptote `g_O(inf) == 1.000`. Optional `use_cage`, `use_cond_oz`, `oz_phys_bounds`, `use_bintr`, and `lam_hp > 0`
+    (`sigma_hp = 1.15 A` -> `B_hp = 104.4 A^2`) add 3D groove-caging, intrinsic site mobility `B_intr(x)`, and zero-DC
+    high-pass Fourier contrast weighting.
     """
     t0 = time.time()
     two_type = (int(n_types) == 2)
@@ -116,6 +144,10 @@ def fit_surfnturf_model(datasets_spec, loss_mode: str = "l2", n_types: int = 10,
     use_tet_eff = bool(use_tet_oz) and bool(use_oz)
     eff_oz_steps = (4 if use_tet_eff else 1) if n_oz_steps is None else int(n_oz_steps)
     use_epol_eff = bool(use_epol) and (not two_type)
+    use_cage_eff = bool(use_cage) and (not two_type)
+    use_cond_oz_eff = bool(use_cond_oz) and bool(use_oz)
+    oz_phys_eff = bool(oz_phys_bounds)
+    use_bintr_eff = bool(use_bintr) and bool(use_blur) and (not two_type)
 
     bundles = []
     for name, map_path, model_path, b_val in datasets_spec:
@@ -140,12 +172,14 @@ def fit_surfnturf_model(datasets_spec, loss_mode: str = "l2", n_types: int = 10,
             grid, members, n_types=eff_n_types, include_hpol=bool(use_hpol),
             include_tet_oz=use_tet_eff, include_epol=use_epol_eff,
             charges=charges, member_weights=wts, return_extra=True,
+            include_cage=use_cage_eff, include_bintr=use_bintr_eff,
         )
         Phi_O, Phi_H, steric_H, extra = feat_res
         bundles.append(DatasetBundle(
             name=name, grid=grid, rho_full=rho_sub, B_map=float(b_val),
             Phi_O=Phi_O, Phi_H=Phi_H, steric_H=steric_H, member_weights=wts,
             F_hbsol=extra['F_hbsol'], E_feats=extra['E_feats'],
+            Cage_feats=extra['Cage_feats'], T_pin_asu=extra['T_pin_asu'], P_near_asu=extra['P_near_asu'],
         ))
 
     spec = WaterFieldSpec(
@@ -154,6 +188,8 @@ def fit_surfnturf_model(datasets_spec, loss_mode: str = "l2", n_types: int = 10,
         n_datasets=len(bundles), use_lp=use_lp_eff, use_tet_oz=use_tet_eff,
         n_oz_steps=eff_oz_steps, use_epol=use_epol_eff,
         use_pauli_cap=bool(use_pauli_cap), zero_bulk_offset=bool(zero_bulk_offset),
+        use_cage=use_cage_eff, use_cond_oz=use_cond_oz_eff,
+        oz_phys_bounds=oz_phys_eff, use_bintr=use_bintr_eff,
     )
     theta0 = spec.init_params()
     if init_theta is not None:
@@ -164,8 +200,10 @@ def fit_surfnturf_model(datasets_spec, loss_mode: str = "l2", n_types: int = 10,
     theta0 = np.clip(theta0, [b[0] for b in bounds], [b[1] for b in bounds])
     inv_nd = 1.0 / max(len(bundles), 1)
     ext_losses = [
-        _make_voxel_plus_f000_loss(ds, loss_mode, lam_f000, target_mean_eA3=target_mean_eA3)
-        if (float(lam_f000) > 0.0 or target_mean_eA3 is not None) else None
+        _make_voxel_plus_f000_loss(
+            ds, loss_mode, lam_f000, target_mean_eA3=target_mean_eA3, lam_hp=lam_hp, sigma_hp=sigma_hp
+        )
+        if (float(lam_f000) > 0.0 or float(lam_hp) > 0.0 or target_mean_eA3 is not None) else None
         for ds in bundles
     ]
 
@@ -192,6 +230,8 @@ def fit_surfnturf_model(datasets_spec, loss_mode: str = "l2", n_types: int = 10,
         use_hpol=bool(use_hpol), use_blur=bool(use_blur), fit_box_scale=False, n_datasets=1,
         use_lp=use_lp_eff, use_tet_oz=use_tet_eff, n_oz_steps=eff_oz_steps,
         use_epol=use_epol_eff, use_pauli_cap=bool(use_pauli_cap), zero_bulk_offset=bool(zero_bulk_offset),
+        use_cage=use_cage_eff, use_cond_oz=use_cond_oz_eff,
+        oz_phys_bounds=oz_phys_eff, use_bintr=use_bintr_eff,
     )
     theta_export = res.x[:spec_export.n_params].copy()
 
@@ -216,6 +256,8 @@ def fit_surfnturf_model(datasets_spec, loss_mode: str = "l2", n_types: int = 10,
                 "loss_mode": loss_mode,
                 "fit_box_scale": int(bool(fit_box_scale)),
                 "lam_f000": float(lam_f000),
+                "lam_hp": float(lam_hp),
+                "sigma_hp": float(sigma_hp),
             },
         )
 

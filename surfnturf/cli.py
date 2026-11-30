@@ -8,6 +8,7 @@ import numpy as np
 import gemmi
 
 from . import __version__
+from .accel import available_backends, backend_info, get_backend, set_backend, use_backend
 from .field import ASUGrid, RHO_BULK, solv_to_fpart
 from .io import (
     choose_sg_grid_shape,
@@ -27,7 +28,7 @@ from .reconnect import reconnect_pdb_to_conformers, write_member_pdbs
 
 _ALLOWED_PREDICT_KEYS = {
     "weights", "B", "grid", "alt", "nconf", "mode", "dmin", "hkl",
-    "bmob", "displace", "ignore_waters", "shape", "complete_h",
+    "bmob", "displace", "ignore_waters", "shape", "complete_h", "condense", "divots_pdb", "backend",
 }
 
 
@@ -115,6 +116,10 @@ def _cmd_predict(args):
     shape_str = kv.get("shape", args.shape)
     exact_shape = tuple(int(x) for x in shape_str.split(",")) if shape_str else None
     complete_h = (not args.no_complete_h) and (kv.get("complete_h", "1").lower() not in ("0", "false", "no"))
+    condense = kv.get("condense", args.condense)
+    divots_pdb = kv.get("divots_pdb", args.divots_pdb)
+    if "backend" in kv:
+        set_backend(kv["backend"])
     if exact_shape is None:
         if hkl_mtz and os.path.isfile(hkl_mtz):
             ref_m = gemmi.read_mtz_file(hkl_mtz)
@@ -130,6 +135,19 @@ def _cmd_predict(args):
         elif str(dmin).lower() != "none":
             gsp = _nyquist_safe_grid_spacing(gsp, float(dmin))
 
+    out = args.out_prefix
+    out_dir = os.path.dirname(os.path.abspath(out))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    res_bulk_path = f"{out}_residual_bulk.ccp4" if divots_pdb else None
+    cond_is_on = str(condense).strip().lower() in ("1", "on", "true", "yes")
+    if divots_pdb and not cond_is_on:
+        print(
+            f"surfnturf note: --divots-pdb requested without --condense on; {out}_solvent.ccp4 retains the full "
+            f"continuous field, while {res_bulk_path} holds the electron-complement continuum excluding {divots_pdb}.",
+            file=sys.stderr,
+        )
+
     cell, sg, grid, members, want_3d, cannot_3d, solv_3d = predict_maps_for_target(
         args.target,
         weights=weights,
@@ -141,11 +159,10 @@ def _cmd_predict(args):
         mode=mode,
         bmob_preset=bmob_preset,
         complete_h=complete_h,
+        condense=condense,
+        divots_pdb_out=divots_pdb,
+        residual_bulk_out=res_bulk_path,
     )
-    out = args.out_prefix
-    out_dir = os.path.dirname(os.path.abspath(out))
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
 
     write_ccp4(f"{out}_want.ccp4", want_3d, cell, sg)
     write_ccp4(f"{out}_cannot.ccp4", cannot_3d, cell, sg)
@@ -271,11 +288,19 @@ def _cmd_fit_bmob(args):
         grid, members, bisos, n_types=spec.n_types, include_hpol=spec.use_hpol,
         include_tet_oz=spec.use_tet_oz, include_epol=spec.use_epol,
         charges=charges, member_weights=wts, return_extra=True,
+        include_cage=spec.use_cage, include_bintr=spec.use_bintr,
     )
     ds_slim = SlimDatasetBundle(
         "bmob", grid, B_map=5.0, Phi_O=Phi_O, Phi_H=Phi_H, steric_H=steric_H,
         member_weights=wts, F_hbsol=extra["F_hbsol"], E_feats=extra["E_feats"],
+        Cage_feats=extra["Cage_feats"], T_pin_asu=extra["T_pin_asu"], P_near_asu=extra["P_near_asu"],
     )
+    if spec.use_bintr:
+        from .field import eval_bintr_asu_and_pullback
+        _, _, _, _, _, _, _, psi_bintr_0, _ = spec.unpack_ext(theta)
+        ds_slim.B_intr_asu, _ = eval_bintr_asu_and_pullback(
+            grid.n_asu, ds_slim.T_pin_asu, ds_slim.P_near_asu, psi_bintr_0
+        )
     mob_asu = reduce_mobility_features_to_asu(mob_feat, wts)
     renderer = MultiBRenderer(grid)
     gO_m, gH_m, sk, _ = compute_pmf_density_with_pullback(spec, ds_slim, theta, need_grad=False)
@@ -290,7 +315,8 @@ def _cmd_fit_bmob(args):
         keep_asu, _ = build_water_keep_mask_asu(grid, wts @ gO_m, wx, wo)
     elif disp_mode == "post" and len(wx) > 0:
         g_hat_init, _, _ = renderer.render_and_pullback(
-            gO_m, gH_m, wts, np.full((1, grid.n_asu), np.log(5.0)), scale_k=sk, compute_grad=False
+            gO_m, gH_m, wts, np.full((1, grid.n_asu), np.log(5.0)), scale_k=sk, compute_grad=False,
+            b_intr_asu=ds_slim.B_intr_asu,
         )
         keep_asu, _ = build_water_keep_mask_asu(grid, g_hat_init, wx, wo)
 
@@ -365,7 +391,9 @@ def _cmd_fit_bmob(args):
     solv_3d = out["solv_3d"]
     bulk_str = ""
     if km_mode == "global_scalar":
-        # Strictly solve k_bulk on targ_fit.work_mask (train_mask when holdout val is active!) so val_mask never leaks
+        # Strictly solve k_bulk on targ_fit.work_mask (train_mask when holdout val is active!) so val_mask never leaks.
+        # Note: on WET models, ordered HOH atoms sit in FCALC and are already displaced out of solv_3d/f_part,
+        # so k_bulk scales the bulk continuum only.
         _, kb_fit = target_full._solve_global_scalar_k0_kb(out["f_part"], targ_fit.work_mask)
         solv_3d = kb_fit * solv_3d
         bulk_str = f", rho_bulk={kb_fit * RHO_BULK:.4f} e/A^3 (k_bulk={kb_fit:.3f})"
@@ -593,6 +621,7 @@ def _cmd_fit_chem(args):
         compute_pmf_density_with_pullback,
         build_water_keep_mask_asu,
         fit_bmob_blind_gated,
+        fit_physical_bmob_on_work,
         load_reciprocal_target_from_fmodel_mtz,
     )
     from .chemfit import (
@@ -626,17 +655,26 @@ def _cmd_fit_chem(args):
     grid = ASUGrid(cell, sg, shape, step=1)
     two_type = (spec.n_types == 2)
     complete_h = not args.no_complete_h
-    members, bisos, wts = load_ensemble_with_bfac(
-        args.pdb, nconf=args.nconf, two_type_heavy_only=two_type, use_lp=spec.use_lp, complete_h=complete_h
+    members, bisos, wts, completed_confs = load_ensemble_with_bfac(
+        args.pdb, nconf=args.nconf, two_type_heavy_only=two_type, use_lp=spec.use_lp,
+        complete_h=complete_h, return_raw_conformers=True,
     )
     Phi_O, Phi_H, steric_H, mob_feat, extra = fast_build_asu_and_mobility(
         grid, members, bisos, n_types=spec.n_types, include_hpol=spec.use_hpol,
         include_tet_oz=spec.use_tet_oz, include_epol=False, member_weights=wts, return_extra=True,
+        include_cage=spec.use_cage, include_bintr=spec.use_bintr,
     )
     ds_slim = SlimDatasetBundle(
         "chem", grid, B_map=5.0, Phi_O=Phi_O, Phi_H=Phi_H, steric_H=steric_H,
         member_weights=wts, F_hbsol=extra["F_hbsol"], E_feats=None,
+        Cage_feats=extra["Cage_feats"], T_pin_asu=extra["T_pin_asu"], P_near_asu=extra["P_near_asu"],
     )
+    if spec.use_bintr:
+        from .field import eval_bintr_asu_and_pullback
+        _, _, _, _, _, _, _, psi_bintr_c, _ = spec.unpack_ext(theta)
+        ds_slim.B_intr_asu, _ = eval_bintr_asu_and_pullback(
+            grid.n_asu, ds_slim.T_pin_asu, ds_slim.P_near_asu, psi_bintr_c
+        )
     mob_asu = reduce_mobility_features_to_asu(mob_feat, wts)
     renderer = MultiBRenderer(grid)
     gO_0, gH_0, sk_0, _ = compute_pmf_density_with_pullback(spec, ds_slim, theta, need_grad=False)
@@ -655,6 +693,13 @@ def _cmd_fit_chem(args):
     if args.bmob_init == "b5":
         z_mob_m = np.full((1, grid.n_asu), np.log(5.0), dtype=np.float64)
         bmob_tag = "b5"
+    elif args.bmob_init == "phys":
+        out_p = fit_physical_bmob_on_work(
+            renderer, target_full.for_training_subset(), ds_slim, mob_asu, cached_0,
+            displace_mode=disp_mode, keep_asu=keep_asu, kmask_mode=km_mode, maxiter=35,
+        )
+        z_mob_m = out_p["z_phys"]
+        bmob_tag = "phys"
     else:
         bm_out = fit_bmob_blind_gated(
             renderer, target_full, ds_slim, mob_asu, cached_0,
@@ -678,6 +723,7 @@ def _cmd_fit_chem(args):
         site_basis = build_chemical_site_basis(
             args.pdb, grid, spec, hkl=(target_full.hkl if use_dfc else None),
             d_hkl=(target_full.d_hkl if use_dfc else None), max_sites=args.max_sites,
+            completed_confs=completed_confs, member_weights=wts, nconf=args.nconf, complete_h=complete_h,
         )
 
     out = fit_chemistry_blind_gated(
@@ -848,6 +894,11 @@ def _cmd_train(args):
     if not datasets:
         raise SystemExit("Provide at least one --dataset or --manifest.")
 
+    use_cage = bool(args.v3) if args.cage is None else bool(args.cage)
+    use_cond_oz = bool(args.v3) if args.cond_oz is None else bool(args.cond_oz)
+    oz_phys_bounds = bool(args.v3) if args.oz_phys_bounds is None else bool(args.oz_phys_bounds)
+    use_bintr = bool(args.v3) if args.bintr is None else bool(args.bintr)
+
     res = fit_surfnturf_model(
         datasets,
         loss_mode=args.loss,
@@ -858,8 +909,14 @@ def _cmd_train(args):
         use_epol=bool(args.epol),
         use_pauli_cap=not args.no_pauli_cap,
         zero_bulk_offset=not args.no_zero_bulk,
+        use_cage=use_cage,
+        use_cond_oz=use_cond_oz,
+        oz_phys_bounds=oz_phys_bounds,
+        use_bintr=use_bintr,
         fit_box_scale=bool(args.fit_box_scale),
         lam_f000=float(args.lam_f000),
+        lam_hp=float(args.lam_hp),
+        sigma_hp=float(args.sigma_hp),
         step=args.step,
         nconf=args.nconf,
         maxiter=args.maxiter,
@@ -884,10 +941,13 @@ def _cmd_score_k1(args):
     target, cell, sg = load_reciprocal_target_from_fmodel_mtz(
         args.fmodel_mtz, data_mtz_path=args.data_mtz, free_flag_value=args.free_flag_value,
     )
+    mean_solv = float(args.mean_solv_eA3) if getattr(args, "mean_solv_eA3", None) is not None else 0.14
     if args.solvent_ccp4:
         solv_3d, m_cell, m_sg, has_sg = read_ccp4_map_checked(args.solvent_ccp4)
         check_crystal_compatibility(m_cell, (m_sg if has_sg else sg), str(args.solvent_ccp4), cell, sg, str(args.fmodel_mtz))
         f_part = solv_to_fpart(solv_3d, cell.volume, target.hkl)
+        if getattr(args, "mean_solv_eA3", None) is None:
+            mean_solv = float(np.mean(solv_3d))
         src_desc = str(args.solvent_ccp4)
     else:
         src_mtz_p = args.fpart_mtz or args.fmodel_mtz
@@ -920,6 +980,26 @@ def _cmd_score_k1(args):
 
     res = target.eval_unscaled_k1(f_part, n_iso_bins=args.iso_bins)
     res["source"] = src_desc
+    res["mean_solv_eA3"] = round(mean_solv, 5)
+
+    # Also diagnose any floating-k_mask protein-core vacuum pedestal in --fmodel-mtz: (1 - bin1 k_mask) * <rho_solv>
+    ped_str = ""
+    fm_check = gemmi.read_mtz_file(args.fmodel_mtz)
+    if "K_MASK" in fm_check.column_labels():
+        km_col = np.asarray(fm_check.column_with_label("K_MASK").array, dtype=np.float64)
+        d_col = np.asarray(fm_check.make_d_array(), dtype=np.float64)
+        ok_km = np.isfinite(km_col) & np.isfinite(d_col)
+        if np.any(ok_km):
+            lo_m = ok_km & (d_col > 10.0)
+            if not np.any(lo_m):
+                lo_m = ok_km & (d_col >= float(np.percentile(d_col[ok_km], 90.0)))
+            bin1_km = float(np.mean(km_col[lo_m]))
+            ped_val = (1.0 - bin1_km) * mean_solv
+            res["input_fmodel_bin1_kmask"] = round(bin1_km, 6)
+            res["input_fmodel_vacuum_pedestal_eA3"] = round(ped_val, 6)
+            if abs(1.0 - bin1_km) > 1e-4:
+                ped_str = f" [input fmodel bin1 k_mask={bin1_km:.3f} -> core pedestal={ped_val:+.4f} e/A^3]"
+
     if args.out_json:
         od = os.path.dirname(os.path.abspath(args.out_json))
         if od:
@@ -934,7 +1014,71 @@ def _cmd_score_k1(args):
     print(
         f"score-k1 (k_mask===1.000): k_iso*k_aniso R_work/R_free = {100.0 * res['r_work_k1_kiso']:.2f}% / "
         f"{100.0 * rf_ki:.2f}% (bin1 k_iso={res['k_iso_bin1']:.3f}{gt10_str}) | "
-        f"1-scalar k0={res['k0_1scalar']:.3f} R_work/R_free = {100.0 * res['r_work_k1_1scalar']:.2f}% / {100.0 * rf_1k:.2f}%"
+        f"1-scalar k0={res['k0_1scalar']:.3f} R_work/R_free = {100.0 * res['r_work_k1_1scalar']:.2f}% / {100.0 * rf_1k:.2f}%{ped_str}"
+    )
+
+
+def _strip_leading_double_dash(items):
+    out = list(items or [])
+    if out and out[0] == "--":
+        out = out[1:]
+    return out
+
+
+def _cmd_refine(args):
+    from .refine import run_unit_scale_refinement
+
+    fk_str = str(args.fix_k_mask).strip().lower()
+    fix_km = None if fk_str in ("", "none", "float", "free") else float(args.fix_k_mask)
+    summary = run_unit_scale_refinement(
+        pdb_path=args.pdb,
+        data_mtz_path=args.data_mtz,
+        out_prefix=args.out_prefix,
+        solvent_mode=args.solvent_mode,
+        fpart_mtz=args.fpart_mtz,
+        fmodel_mtz=args.fmodel_mtz,
+        weights=args.weights,
+        bmob_mode=args.bmob_mode,
+        kmask_fit_mode=args.kmask_fit_mode,
+        rounds=args.rounds,
+        macro_cycles=args.macro_cycles,
+        strategy=args.strategy,
+        fix_k_mask=fix_km,
+        low_res_k_iso_d_cut=float(args.low_res_kiso_dcut),
+        disable_f_part1=(not args.keep_f_part1),
+        suppress_adp_back_trace=(not args.keep_adp_back_trace),
+        grid_spacing=args.grid,
+        nconf=args.nconf,
+        free_flag_value=args.free_flag_value,
+        condense=args.condense,
+        phenix_python=args.phenix_python,
+        extra_phenix_args=_strip_leading_double_dash(args.phenix_args),
+        workers=args.workers,
+    )
+    fin = summary["final"]
+    km_desc = "floating" if fix_km is None else f"{fin['k_mask_min']:.4f}..{fin['k_mask_max']:.4f}"
+    print(
+        f"refine ({summary['solvent_mode']}, rounds={summary['rounds']}x{summary['macro_cycles_per_round']}cyc, "
+        f"K_MASK={km_desc}): Final R_work / R_free = {100.0 * fin['r_work']:.2f}% / {100.0 * fin['r_free']:.2f}% "
+        f"-> {fin['refined_pdb']}, {summary['summary_json']}"
+    )
+
+
+def _cmd_phenix_k1(args):
+    from .refine import discover_phenix_python, invoke_phenix_k1_subprocess
+
+    fk_str = str(args.fix_k_mask).strip().lower()
+    fix_km = None if fk_str in ("", "none", "float", "free") else float(args.fix_k_mask)
+    pp = discover_phenix_python(args.phenix_python)
+    invoke_phenix_k1_subprocess(
+        pp,
+        _strip_leading_double_dash(args.phenix_args),
+        fix_k_mask=fix_km,
+        low_res_k_iso_d_cut=float(args.low_res_kiso_dcut),
+        disable_f_part1=(not args.keep_f_part1),
+        suppress_adp_back_trace=(not args.keep_adp_back_trace),
+        log_path=args.log,
+        omp_threads=args.omp_threads,
     )
 
 
@@ -950,20 +1094,39 @@ def _cmd_test(_args):
     sys.exit(0 if result.wasSuccessful() else 1)
 
 
+def _cmd_backends(_args):
+    print(json.dumps(backend_info(), indent=2))
+
+
 def build_parser() -> argparse.ArgumentParser:
+    backend_parent = argparse.ArgumentParser(add_help=False)
+    backend_parent.add_argument(
+        "--backend",
+        default=argparse.SUPPRESS,
+        choices=["auto", "python", "py", "omp", "c", "cuda", "gpu"],
+        help="Compute backend ('auto', 'python' reference, 'omp' C+OpenMP, or 'cuda' GPU).",
+    )
+
     p = argparse.ArgumentParser(
         prog="surfnturf",
         description="surfNturf: Differentiable multi-conformer crystal hydration (Surf), conformer reconnection (Turf), 3D B(x) mobility, and X-ray solvent modelling.",
     )
     p.add_argument("--version", action="version", version=f"surfNturf {__version__}")
+    p.add_argument(
+        "--backend",
+        dest="top_backend",
+        default=None,
+        choices=["auto", "python", "py", "omp", "c", "cuda", "gpu"],
+        help="Compute backend ('auto', 'python' reference, 'omp' C+OpenMP, or 'cuda' GPU; also settable via SURFNTURF_BACKEND).",
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
     # 1. predict
-    sp = sub.add_parser("predict", help="Predict hydration maps (_want, _cannot, _solvent, _bulk) and FPART/PHIPART MTZ.")
+    sp = sub.add_parser("predict", parents=[backend_parent], help="Predict hydration maps (_want, _cannot, _solvent, _bulk) and FPART/PHIPART MTZ.")
     sp.add_argument("target", help="Input PDB/mmCIF file or directory of conformer member PDBs.")
     sp.add_argument("out_prefix", help="Output file prefix.")
     sp.add_argument("extra", nargs="*", help="Optional key=value overrides (e.g. B=5.0 hkl=refme.mtz).")
-    sp.add_argument("--weights", default="l2", help="Pretrained weights ('l2', 'kl', 'v1_l2', 'v1_kl', or .npz; default: l2).")
+    sp.add_argument("--weights", default="l2", help="Pretrained weights ('l2', 'kl', 'v3_l2', 'v3_kl', 'v2_l2', 'v2_kl', 'v1_l2', 'v1_kl', or .npz; default: l2).")
     sp.add_argument("--B", type=float, default=5.0, help="Isotropic water B-factor in A^2 when --bmob is not set (default: 5.0).")
     sp.add_argument("--bmob", default=None, help="Optional 0-shot physical 3D mobility preset ('dry_a4' or 'wet_b5b').")
     sp.add_argument("--grid", type=float, default=0.45, help="Target grid spacing in Angstroms (default: 0.45).")
@@ -976,10 +1139,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--displace", default="auto", choices=["auto", "0", "1"], help="Displace ordered HOH atoms ('auto', '0', '1').")
     sp.add_argument("--ignore-waters", action="store_true", help="Ignore ordered HOH atoms in input PDB (DRY prediction).")
     sp.add_argument("--no-complete-h", action="store_true", help="Disable automatic riding-hydrogen completion on H-less/partial-H PDBs.")
+    sp.add_argument("--condense", default="auto", choices=["auto", "on", "off", "1", "0"],
+                    help="Discrete hydration divot condensation ('on'/'1' condenses basins into IT92 beads; default 'auto'/'off' keeps analytical C-inf field).")
+    sp.add_argument("--divots-pdb", default=None, help="Optional output PDB path for predicted discrete HOH divot sites.")
     sp.set_defaults(func=_cmd_predict)
 
     # 2. reconnect
-    su = sub.add_parser("reconnect", help="Expand a multi-altloc PDB into clash-free geometry-reconnected complete conformers.")
+    su = sub.add_parser("reconnect", parents=[backend_parent], help="Expand a multi-altloc PDB into clash-free geometry-reconnected complete conformers.")
     su.add_argument("pdb", help="Input multi-altloc PDB/mmCIF file.")
     su.add_argument("out_dir", help="Output directory for m01.pdb .. mNN.pdb.")
     su.add_argument("--nconf", type=int, default=32, help="Number of complete conformers (default: 32).")
@@ -990,7 +1156,7 @@ def build_parser() -> argparse.ArgumentParser:
     su.set_defaults(func=_cmd_reconnect)
 
     # 3. fit-bmob
-    sb = sub.add_parser("fit-bmob", help="Fit spatially varying 3D water mobility B(x) against 90%% work_train |Fo| with 5%% work_val gating.")
+    sb = sub.add_parser("fit-bmob", parents=[backend_parent], help="Fit spatially varying 3D water mobility B(x) against 90%% work_train |Fo| with 5%% work_val gating.")
     sb.add_argument("--pdb", required=True, help="Input macromolecular model PDB/mmCIF or member directory.")
     sb.add_argument("--fmodel-mtz", required=True, help="Phenix *_f_model.mtz (from export_final_f_model=True).")
     sb.add_argument("--out", required=True, help="Output prefix for _solvent.ccp4 and _fpart.mtz.")
@@ -1020,7 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
     sb.set_defaults(func=_cmd_fit_bmob)
 
     # 4. fit-divot
-    sd = sub.add_parser("fit-divot", help="Fit sparse ContinuousPeakDict / WatershedDivotDict / W_mc solvent on work |Fo|.")
+    sd = sub.add_parser("fit-divot", parents=[backend_parent], help="Fit sparse ContinuousPeakDict / WatershedDivotDict / W_mc solvent on work |Fo|.")
     sd.add_argument("--pdb", required=True, help="Input macromolecular model PDB/mmCIF (defines open-solvent envelope).")
     sd.add_argument("--fmodel-mtz", required=True, help="Phenix *_f_model.mtz (from export_final_f_model=True).")
     sd.add_argument("--out", required=True, help="Output prefix for _solvent.ccp4 and _fpart.mtz.")
@@ -1044,7 +1210,7 @@ def build_parser() -> argparse.ArgumentParser:
     sd.set_defaults(func=_cmd_fit_divot)
 
     # 5. fit-chem
-    sc = sub.add_parser("fit-chem", help="Feed 90%% work_train |Fo| back into mother-liquor & solute chemistry (5%% work_val gated, R-free untouched).")
+    sc = sub.add_parser("fit-chem", parents=[backend_parent], help="Feed 90%% work_train |Fo| back into mother-liquor & solute chemistry (5%% work_val gated, R-free untouched).")
     sc.add_argument("--pdb", required=True, help="Input macromolecular model PDB/mmCIF.")
     sc.add_argument("--fmodel-mtz", required=True, help="Phenix *_f_model.mtz (from export_final_f_model=True).")
     sc.add_argument("--out", required=True, help="Output prefix for _solvent.ccp4, _fpart.mtz, and _chem.json.")
@@ -1057,7 +1223,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Chemical feedback stage ('auto' gates base/env/sites/joint on unseen 5%% work_val; default: auto).")
     sc.add_argument("--kmask-mode", default="global_scalar", choices=["global_scalar", "fixed_one", "per_bin"],
                     help="Reciprocal mother-liquor scale mode (default: global_scalar).")
-    sc.add_argument("--bmob-init", default="auto", choices=["auto", "b5"], help="3D B(x) mobility baseline ('auto' or 'b5').")
+    sc.add_argument("--bmob-init", default="auto", choices=["auto", "phys", "b5"],
+                    help="3D B(x) mobility baseline ('auto', 'phys' 6-param protein-tethered law without per-voxel dz_asu, or 'b5').")
     sc.add_argument("--displace", default="auto", choices=["auto", "none", "pre", "post"], help="Ordered-water displacement mode.")
     sc.add_argument("--atomic-dfc", action="store_true", help="Include direct IT92 atomic Delta F_calc during site inference even without --out-pdb.")
     sc.add_argument("--max-sites", type=int, default=160, help="Maximum ambiguous solute chemical sites enumerated (default: 160).")
@@ -1070,7 +1237,7 @@ def build_parser() -> argparse.ArgumentParser:
     sc.set_defaults(func=_cmd_fit_chem)
 
     # 6. fit-micelle
-    sm = sub.add_parser("fit-micelle", help="Fit 3-zone amphiphilic detergent micelle / lipid belt on 90%% work_train |Fo| (5%% work_val gated).")
+    sm = sub.add_parser("fit-micelle", parents=[backend_parent], help="Fit 3-zone amphiphilic detergent micelle / lipid belt on 90%% work_train |Fo| (5%% work_val gated).")
     sm.add_argument("--pdb", required=True, help="Input membrane-protein PDB/mmCIF (transmembrane belt & aqueous pores detected automatically).")
     sm.add_argument("--fmodel-mtz", required=True, help="Phenix *_f_model.mtz (from export_final_f_model=True).")
     sm.add_argument("--out", required=True, help="Output prefix for _solvent.ccp4, _fpart.mtz, and _micelle.json.")
@@ -1091,7 +1258,7 @@ def build_parser() -> argparse.ArgumentParser:
     sm.set_defaults(func=_cmd_fit_micelle)
 
     # 5. train
-    st = sub.add_parser("train", help="Fit surfNturf hydration PMF+LP+TetOZ weights to MD solvent CCP4 maps.")
+    st = sub.add_parser("train", parents=[backend_parent], help="Fit surfNturf hydration PMF+LP+TetOZ weights to MD solvent CCP4 maps.")
     st.add_argument("--dataset", action="append", default=[], help="'[name:]map.ccp4:model.pdb_or_dir:B_map' (repeatable).")
     st.add_argument("--manifest", default=None, help="JSON list of {'name','map','model','B'} objects.")
     st.add_argument("--out", required=True, help="Output .npz weights path.")
@@ -1105,37 +1272,127 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Enable screened AMBER-charge crystal E-field polarization (+Epol, off by default).")
     st.add_argument("--no-pauli-cap", action="store_true", help="Disable Rosenfeld 0D 1-water exclusion cavity cap.")
     st.add_argument("--no-zero-bulk", action="store_true", help="Disable exact empty-bulk asymptote subtraction.")
+    st.add_argument("--v3", action="store_true", default=False,
+                    help="Enable all v3 228-parameter Stage-I features (cage + cond-oz + oz-phys-bounds + bintr; off by default to match 219-param l2).")
+    st.add_argument("--cage", dest="cage", action="store_true", default=None, help="Enable 6-channel 3D groove-caging & directional H-bond features.")
+    st.add_argument("--no-cage", dest="cage", action="store_false", help="Disable 6-channel 3D groove-caging & directional H-bond features.")
+    st.add_argument("--cond-oz", dest="cond_oz", action="store_true", default=None, help="Enable conditional open-conformer OZ & PauliCap evaluation.")
+    st.add_argument("--no-cond-oz", dest="cond_oz", action="store_false", help="Disable conditional open-conformer OZ & PauliCap evaluation.")
+    st.add_argument("--oz-phys-bounds", dest="oz_phys_bounds", action="store_true", default=None, help="Enable physical sign bounds on hard-core/2.8A OZ shells.")
+    st.add_argument("--no-oz-phys-bounds", dest="oz_phys_bounds", action="store_false", help="Disable physical sign bounds on hard-core/2.8A OZ shells.")
+    st.add_argument("--bintr", dest="bintr", action="store_true", default=None, help="Enable intrinsic site thermal mobility B_intr(x) rendering.")
+    st.add_argument("--no-bintr", dest="bintr", action="store_false", help="Disable intrinsic site thermal mobility B_intr(x) rendering.")
     st.add_argument("--fit-box-scale", action="store_true", default=False,
                     help="Fit per-dataset disposable box scale (off by default to preserve exact k=1 F000 stoichiometry).")
     st.add_argument("--lam-f000", type=float, default=0.25,
                     help="Unit-cell F000 / mean solvent density conservation weight (default: 0.25).")
+    st.add_argument("--lam-hp", type=float, default=0.0,
+                    help="Zero-DC high-pass (sigma_hp=1.15 A) ordered-contrast Fourier loss weight (default: 0.0; 0.10 used for v3_kl).")
+    st.add_argument("--sigma-hp", type=float, default=1.15,
+                    help="Real-space Gaussian high-pass width sigma_hp in A (B_hp = 8*pi^2*sigma_hp^2 = 104.4 A^2; default: 1.15).")
     st.add_argument("--step", type=int, default=2, help="Grid subsampling stride during training (default: 2).")
     st.add_argument("--nconf", type=int, default=32, help="Conformer count for multi-altloc PDBs (default: 32).")
     st.add_argument("--maxiter", type=int, default=220, help="Max L-BFGS-B iterations (default: 220).")
     st.set_defaults(func=_cmd_train)
 
     # 8. score-k1
-    sk1 = sub.add_parser("score-k1", help="Unconfounded strict k_mask=1.000 ruler (with work-fitted per-bin k_iso*k_aniso + 1-scalar k0).")
+    sk1 = sub.add_parser("score-k1", parents=[backend_parent], help="Unconfounded strict k_mask=1.000 ruler (with work-fitted per-bin k_iso*k_aniso + 1-scalar k0).")
     sk1.add_argument("--fmodel-mtz", required=True, help="Phenix *_f_model.mtz supplying FOBS, R_FREE_FLAGS, FCALC, PHIFCALC, K_ANISOTROPIC.")
     sk1.add_argument("--fpart-mtz", default=None, help="Optional FPART/PHIPART MTZ (defaults to FMASK/PHIFMASK in --fmodel-mtz).")
     sk1.add_argument("--solvent-ccp4", default=None, help="Optional solvent CCP4 map in e/A^3 to score directly at k_mask=1.000.")
     sk1.add_argument("--data-mtz", default=None, help="Optional diffraction MTZ for FreeR_flag check.")
     sk1.add_argument("--free-flag-value", type=int, default=None, help="R-free flag value marking the test set.")
     sk1.add_argument("--iso-bins", type=int, default=11, help="Number of logarithmic-resolution k_iso shells (default: 11).")
+    sk1.add_argument("--mean-solv-eA3", type=float, default=None,
+                     help="Mean unit-cell solvent density <rho_solv> in e/A^3 for (1 - bin1 k_mask)*<rho_solv> pedestal report (auto from --solvent-ccp4, else 0.14).")
     sk1.add_argument("--out-json", default=None, help="Optional JSON output path.")
     sk1.set_defaults(func=_cmd_score_k1)
 
-    # 6. test
-    stest = sub.add_parser("test", help="Run surfNturf's analytical & finite-difference verification suite.")
+    # 9. refine (coupled surfNturf + unit-scale phenix.refine)
+    sref = sub.add_parser(
+        "refine",
+        parents=[backend_parent],
+        help="Run crystallographic refinement in phenix.refine at strict unit solvent scale (K_MASK===1.000, zero vacuum offset, per-bin k_iso*k_aniso retained).",
+    )
+    sref.add_argument("pdb", help="Starting atomic model (.pdb or .cif).")
+    sref.add_argument("data_mtz", help="Diffraction data MTZ with R-free flags.")
+    sref.add_argument("--out-prefix", required=True, help="Output prefix for solvent maps, refined PDB/MTZ, and summary JSON.")
+    sref.add_argument(
+        "--solvent-mode",
+        default="bmob",
+        choices=["bmob", "haze", "haze_peak", "hybrid", "peak", "divot", "predict", "fpart"],
+        help="Solvent modelling mode before each Phenix round ('bmob' or 'haze_peak' strictly conserve F000 & 0.0000 core vacuum; default: bmob).",
+    )
+    sref.add_argument("--fpart-mtz", default=None, help="Precomputed FPART/PHIPART MTZ when --solvent-mode=fpart.")
+    sref.add_argument("--fmodel-mtz", default=None, help="Optional initial *_f_model.mtz to skip round-1 0-cycle bootstrap.")
+    sref.add_argument("--weights", default="l2", help="surfNturf pretrained weights ('l2', 'kl', or .npz; default: l2).")
+    sref.add_argument("--bmob-mode", default="auto", choices=["auto", "uniform", "phys", "tb32", "joint"], help="Mobility fit mode (default: auto).")
+    sref.add_argument("--kmask-fit-mode", default="fixed_one", choices=["fixed_one", "global_scalar"], help="Mother-liquor scale mode during fit-bmob (default: fixed_one).")
+    sref.add_argument("--rounds", type=int, default=1, help="Number of outer (surfNturf solvent -> phenix.refine) rounds (default: 1).")
+    sref.add_argument("--macro-cycles", type=int, default=3, help="Phenix macro-cycles per outer round (default: 3).")
+    sref.add_argument("--strategy", default=None, help="Optional Phenix refinement.refine.strategy (e.g. 'individual_sites+occupancies').")
+    sref.add_argument("--fix-k-mask", default="1.0", help="Fixed K_MASK value ('1.0' locks K_MASK===1.000; 'none' allows floating per-bin k_mask; default: 1.0).")
+    sref.add_argument("--low-res-kiso-dcut", type=float, default=6.0, help="Tie per-bin k_iso in bins with d > dcut (A) to smooth Wilson curve anchored at d <= dcut (0 disables; default: 6.0).")
+    sref.add_argument("--keep-f-part1", action="store_true", help="Do not disable Phenix update_f_part1 when fix_k_mask is active.")
+    sref.add_argument("--keep-adp-back-trace", action="store_true", help="Do not suppress Phenix overall isotropic ADP back-trace when fix_k_mask is active.")
+    sref.add_argument("--grid", type=float, default=0.45, help="Solvent grid spacing in A (default: 0.45).")
+    sref.add_argument("--nconf", type=int, default=32, help="Conformer count for multi-altloc models (default: 32).")
+    sref.add_argument("--condense", default="auto", choices=["auto", "on", "off", "1", "0"], help="Stage-II basin condensation mode (default: auto).")
+    sref.add_argument("--free-flag-value", type=int, default=None, help="R-free flag value marking the test set.")
+    sref.add_argument("--workers", type=int, default=4, help="FFT worker threads (default: 4).")
+    sref.add_argument("--phenix-python", default=None, help="Explicit path to phenix.python.")
+    sref.add_argument("phenix_args", nargs="*", help="Additional .eff files or PHIL key=value arguments forwarded to phenix.refine.")
+    sref.set_defaults(func=_cmd_refine)
+
+    # 10. phenix-k1 (thin pass-through drop-in replacement for phenix.refine)
+    spk1 = sub.add_parser(
+        "phenix-k1",
+        help="Drop-in phenix.refine wrapper locking K_MASK===1.000 while keeping mode=fast per-bin k_isotropic*k_anisotropic.",
+    )
+    spk1.add_argument("--fix-k-mask", default="1.0", help="Fixed K_MASK value (default: 1.0; 'none' for floating).")
+    spk1.add_argument("--low-res-kiso-dcut", type=float, default=6.0, help="Tie per-bin k_iso in bins with d > dcut (A) to smooth Wilson curve anchored at d <= dcut (0 disables; default: 6.0).")
+    spk1.add_argument("--keep-f-part1", action="store_true", help="Do not disable Phenix update_f_part1 when fix_k_mask is active.")
+    spk1.add_argument("--keep-adp-back-trace", action="store_true", help="Do not suppress Phenix overall isotropic ADP back-trace when fix_k_mask is active.")
+    spk1.add_argument("--phenix-python", default=None, help="Explicit path to phenix.python.")
+    spk1.add_argument("--log", default=None, help="Optional output log path.")
+    spk1.add_argument("--omp-threads", type=int, default=1, help="OMP_NUM_THREADS for Phenix (default: 1).")
+    spk1.add_argument("phenix_args", nargs="*", help="All phenix.refine arguments (use '--' before any flags starting with '-').")
+    spk1.set_defaults(func=_cmd_phenix_k1)
+
+    # 11. test
+    stest = sub.add_parser("test", parents=[backend_parent], help="Run surfNturf's analytical & finite-difference verification suite.")
     stest.set_defaults(func=_cmd_test)
+
+    # 12. backends
+    sbk = sub.add_parser("backends", parents=[backend_parent], help="Inspect available and active compute backends (python, omp, cuda).")
+    sbk.set_defaults(func=_cmd_backends)
 
     return p
 
 
-def main(argv=None):
+def parse_cli_args(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    dash_tail = []
+    if "--" in raw:
+        idx = raw.index("--")
+        raw, dash_tail = raw[:idx], raw[idx + 1:]
     parser = build_parser()
-    args = parser.parse_args(argv)
-    args.func(args)
+    args = parser.parse_args(raw)
+    if hasattr(args, "phenix_args"):
+        args.phenix_args = list(args.phenix_args) + dash_tail
+    elif dash_tail:
+        parser.error(f"unrecognized arguments after '--': {' '.join(dash_tail)}")
+    return args
+
+
+def main(argv=None):
+    args = parse_cli_args(argv)
+    chosen_bk = getattr(args, "backend", None) or getattr(args, "top_backend", None)
+    if chosen_bk is not None:
+        with use_backend(chosen_bk):
+            args.func(args)
+    else:
+        args.func(args)
 
 
 if __name__ == "__main__":

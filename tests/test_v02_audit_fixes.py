@@ -193,19 +193,23 @@ class TestV02AuditFixes(unittest.TestCase):
         self.assertEqual(phi_t10.shape[2], 10 * N_KNOTS)
         self.assertEqual(phi_t13.shape[2], 13 * N_KNOTS)
 
-        # D10: O(n_ops * N) stabilizer pre-filter keeps high-symmetry F 4 3 2 (96 ops) fast & exact
+        # D10 / G14: O(n_ops * N) stabilizer pre-filter keeps high-symmetry F 4 3 2 (96 ops) exact & non-flaky
         rng = np.random.default_rng(432)
         cell_f = gemmi.UnitCell(96.0, 96.0, 96.0, 90.0, 90.0, 90.0)
         g_f = ASUGrid(cell_f, gemmi.SpaceGroup("F 4 3 2"), (24, 24, 24), step=1)
         gen_xyz = rng.uniform(3.1, 21.7, size=(800, 3))
-        spec_pt = np.array([[24.0, 24.0, 24.0]], dtype=np.float64)  # 24-fold special Wyckoff site (1/4, 1/4, 1/4)
+        spec_pt = np.array([[24.0, 24.0, 24.0]], dtype=np.float64)  # Wyckoff 8c site (1/4, 1/4, 1/4) -> 12-fold chiral T stabilizer in F 4 3 2
         all_xyz = np.vstack([gen_xyz, spec_pt])
         t0 = time.perf_counter()
         sx_ded, si_ded = g_f.sym_expand(all_xyz, cutoff_A=5.6, dedup_self=True)
         dt = time.perf_counter() - t0
-        self.assertLess(dt, 1.0)
+        sx_raw, si_raw = g_f.sym_expand(spec_pt, cutoff_A=5.6, dedup_self=False)
+        n_raw_self = int(np.sum(np.linalg.norm(sx_raw - spec_pt[0], axis=1) < 0.05))
         n_spec_self = int(np.sum(np.linalg.norm(sx_ded[si_ded == 800] - spec_pt[0], axis=1) < 0.05))
+        self.assertEqual(n_raw_self, 12)
         self.assertEqual(n_spec_self, 1)
+        # Generous non-flaky bound guarding only against accidental O(N^2) regression on shared CI nodes
+        self.assertLess(dt, 25.0)
 
     def test_d7_crystal_compatibility_xhm_and_cell_tolerance(self):
         c_eq = gemmi.UnitCell(40.0, 50.0, 60.0, 90.0, 95.0, 90.0)

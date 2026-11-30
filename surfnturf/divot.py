@@ -265,60 +265,111 @@ class CrystalGridOps:
 
 
 def build_open_solvent_envelope(cgrid: CrystalGridOps, pdb_path, r_vdw=2.15, width=0.18, smooth_B=8.0):
-    """Compute occupancy-weighted open-solvent fraction f_open(x) in [0, 1] across all neighboring atoms & altlocs."""
-    st = gemmi.read_structure(pdb_path)
-    by_alt = {}
-    blank_items = []
-    for ch in st[0]:
-        for r in ch:
-            if r.name in ('HOH', 'WAT', 'DOD'):
-                continue
-            for a in r:
-                if a.element.name in ('H', 'D') or a.occ <= 0.0:
-                    continue
-                pos = a.pos.tolist()
-                if a.altloc in ('\0', ' '):
-                    blank_items.append((pos, min(float(a.occ), 1.0)))
-                else:
-                    by_alt.setdefault(a.altloc, []).append((pos, min(float(a.occ), 1.0)))
+    """Compute occupancy-weighted open-solvent fraction f_open(x) in [0, 1] across all neighboring atoms & altlocs.
 
+    Supports both single/multi-altloc PDB/mmCIF files and conformer-ensemble directories (`m*.pdb` / `*.pdb`).
+    """
     asu_pts = cgrid.asu_xyz
     tree_asu = cKDTree(asu_pts)
     cut_env = float(r_vdw) + 6.0 * float(width)
 
-    open_blank = np.ones(cgrid.n_asu, dtype=np.float64)
-    if blank_items:
-        xyz_b = np.array([it[0] for it in blank_items], dtype=np.float64)
-        occ_b = np.array([it[1] for it in blank_items], dtype=np.float64)
-        sx, so = cgrid.sym_expand_xyz(xyz_b, cutoff_A=cut_env, occ_arr=occ_b)
-        if len(sx):
-            nb = tree_asu.query_ball_point(sx, cut_env)
-            lens = np.array([len(x) for x in nb], dtype=np.int32)
-            if lens.sum() > 0:
-                ai = np.repeat(np.arange(len(sx), dtype=np.int32), lens)
-                pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
-                d_b = np.linalg.norm(asu_pts[pi] - sx[ai], axis=1)
-                p_blk = np.clip(so[ai] * expit((r_vdw - d_b) / width), 0.0, 1.0 - 1e-12)
-                log_open = np.bincount(pi, weights=np.log1p(-p_blk), minlength=cgrid.n_asu)
-                open_blank = np.exp(log_open)
+    def _product_open_from_xyz_occ(xyz_arr: np.ndarray, occ_arr: np.ndarray) -> np.ndarray:
+        if len(xyz_arr) == 0:
+            return np.ones(cgrid.n_asu, dtype=np.float64)
+        sx, so = cgrid.sym_expand_xyz(xyz_arr, cutoff_A=cut_env, occ_arr=occ_arr)
+        if len(sx) == 0:
+            return np.ones(cgrid.n_asu, dtype=np.float64)
+        nb = tree_asu.query_ball_point(sx, cut_env)
+        lens = np.array([len(x) for x in nb], dtype=np.int32)
+        if lens.sum() == 0:
+            return np.ones(cgrid.n_asu, dtype=np.float64)
+        ai = np.repeat(np.arange(len(sx), dtype=np.int32), lens)
+        pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
+        d_b = np.linalg.norm(asu_pts[pi] - sx[ai], axis=1)
+        p_blk = np.clip(so[ai] * expit((r_vdw - d_b) / width), 0.0, 1.0 - 1e-12)
+        log_open = np.bincount(pi, weights=np.log1p(-p_blk), minlength=cgrid.n_asu)
+        return np.exp(log_open)
 
-    blocked_alt = np.zeros(cgrid.n_asu, dtype=np.float64)
-    for alt, items in sorted(by_alt.items()):
-        xyz_a = np.array([it[0] for it in items], dtype=np.float64)
-        occ_a = np.array([it[1] for it in items], dtype=np.float64)
-        sx, so = cgrid.sym_expand_xyz(xyz_a, cutoff_A=cut_env, occ_arr=occ_a)
-        if len(sx):
-            nb = tree_asu.query_ball_point(sx, cut_env)
-            lens = np.array([len(x) for x in nb], dtype=np.int32)
-            if lens.sum() > 0:
-                ai = np.repeat(np.arange(len(sx), dtype=np.int32), lens)
-                pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
-                d_a = np.linalg.norm(asu_pts[pi] - sx[ai], axis=1)
-                blk_cur = np.zeros(cgrid.n_asu, dtype=np.float64)
-                np.maximum.at(blk_cur, pi, so[ai] * expit((r_vdw - d_a) / width))
-                blocked_alt += blk_cur
+    if os.path.isdir(str(pdb_path)):
+        import glob as _glob
+        pdbs = sorted(_glob.glob(os.path.join(str(pdb_path), 'm*.pdb')))
+        if not pdbs:
+            pdbs = sorted(_glob.glob(os.path.join(str(pdb_path), '*.pdb')))
+        if not pdbs:
+            raise ValueError(f"No .pdb files found in ensemble directory {pdb_path!r}")
+        member_maps = []
+        common_keys = None
+        for fp in pdbs:
+            stm = gemmi.read_structure(fp)
+            cmap = {}
+            for ch in stm[0]:
+                for r in ch:
+                    if r.name in ('HOH', 'WAT', 'DOD'):
+                        continue
+                    for a in r:
+                        if a.element.name in ('H', 'D') or a.occ <= 0.0:
+                            continue
+                        p = (round(float(a.pos.x), 3), round(float(a.pos.y), 3), round(float(a.pos.z), 3))
+                        cmap[p] = [float(a.pos.x), float(a.pos.y), float(a.pos.z)]
+            member_maps.append(cmap)
+            common_keys = set(cmap.keys()) if common_keys is None else (common_keys & set(cmap.keys()))
+        common_keys = common_keys or set()
+        if common_keys:
+            xyz_c = np.array([member_maps[0][k] for k in sorted(common_keys)], dtype=np.float64)
+            open_common = _product_open_from_xyz_occ(xyz_c, np.ones(len(xyz_c), dtype=np.float64))
+        else:
+            open_common = np.ones(cgrid.n_asu, dtype=np.float64)
+        acc_var = np.zeros(cgrid.n_asu, dtype=np.float64)
+        for cmap in member_maps:
+            v_pts = [pt for k, pt in cmap.items() if k not in common_keys]
+            if v_pts:
+                xyz_v = np.array(v_pts, dtype=np.float64)
+                acc_var += _product_open_from_xyz_occ(xyz_v, np.ones(len(xyz_v), dtype=np.float64))
+            else:
+                acc_var += 1.0
+        f_open_asu = np.clip(open_common * (acc_var / float(len(member_maps))), 0.0, 1.0)
+    else:
+        st = gemmi.read_structure(str(pdb_path))
+        by_alt = {}
+        blank_items = []
+        for ch in st[0]:
+            for r in ch:
+                if r.name in ('HOH', 'WAT', 'DOD'):
+                    continue
+                for a in r:
+                    if a.element.name in ('H', 'D') or a.occ <= 0.0:
+                        continue
+                    pos = a.pos.tolist()
+                    if a.altloc in ('\0', ' '):
+                        blank_items.append((pos, min(float(a.occ), 1.0)))
+                    else:
+                        by_alt.setdefault(a.altloc, []).append((pos, min(float(a.occ), 1.0)))
 
-    f_open_asu = np.clip(open_blank * np.clip(1.0 - blocked_alt, 0.0, 1.0), 0.0, 1.0)
+        if blank_items:
+            xyz_b = np.array([it[0] for it in blank_items], dtype=np.float64)
+            occ_b = np.array([it[1] for it in blank_items], dtype=np.float64)
+            open_blank = _product_open_from_xyz_occ(xyz_b, occ_b)
+        else:
+            open_blank = np.ones(cgrid.n_asu, dtype=np.float64)
+
+        blocked_alt = np.zeros(cgrid.n_asu, dtype=np.float64)
+        for alt, items in sorted(by_alt.items()):
+            xyz_a = np.array([it[0] for it in items], dtype=np.float64)
+            occ_a = np.array([it[1] for it in items], dtype=np.float64)
+            sx, so = cgrid.sym_expand_xyz(xyz_a, cutoff_A=cut_env, occ_arr=occ_a)
+            if len(sx):
+                nb = tree_asu.query_ball_point(sx, cut_env)
+                lens = np.array([len(x) for x in nb], dtype=np.int32)
+                if lens.sum() > 0:
+                    ai = np.repeat(np.arange(len(sx), dtype=np.int32), lens)
+                    pi = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb if len(x)])
+                    d_a = np.linalg.norm(asu_pts[pi] - sx[ai], axis=1)
+                    blk_cur = np.zeros(cgrid.n_asu, dtype=np.float64)
+                    np.maximum.at(blk_cur, pi, so[ai] * expit((r_vdw - d_a) / width))
+                    blocked_alt += blk_cur
+
+        f_open_asu = np.clip(open_blank * np.clip(1.0 - blocked_alt, 0.0, 1.0), 0.0, 1.0)
+
     f_open_3d = f_open_asu[cgrid.full_to_asu].reshape(cgrid.shape)
     if smooth_B > 0.0:
         f_open_3d = np.clip(cgrid.sym_s(cgrid.gaussian_blur(f_open_3d, smooth_B)), 0.0, 1.0)
@@ -742,12 +793,14 @@ class WatershedDivotDict:
         sigma = max(1.4826 * float(np.median(np.abs(open_vals - np.median(open_vals)))), 1e-6)
         self.sigma = sigma
 
-        templates_asu = []
+        by_sign = {}
+        max_div = max(0, int(max_divots))
 
         for sign in (+1.0, -1.0):
             smap = sign * wmap
             active = (smap >= z_floor * sigma) & (open_mask_3d >= open_min)
-            if not np.any(active):
+            if not np.any(active) or max_div == 0:
+                by_sign[sign] = []
                 continue
 
             best_slope = np.zeros(cgrid.shape, dtype=np.float64)
@@ -786,8 +839,9 @@ class WatershedDivotDict:
                 cand_divots.append((pk_z, int(orb), int(rep_vox)))
 
             cand_divots.sort(key=lambda t: -t[0])
+            sign_templates = []
             for pk_z, orb, rep_vox in cand_divots:
-                if len(templates_asu) >= max_divots:
+                if len(sign_templates) >= max_div:
                     break
                 vox_in_basin = act_vox[act_orbits == orb]
                 asu_in_basin = np.unique(cgrid.full_to_asu[vox_in_basin])
@@ -809,10 +863,26 @@ class WatershedDivotDict:
                 tmpl_asu = tmpl_3d.ravel()[cgrid.asu_reps]
                 mx = float(np.max(np.abs(tmpl_asu)))
                 if mx > 1e-8:
-                    templates_asu.append((pk_z, tmpl_asu / mx, sign, int(len(keep_a))))
+                    sign_templates.append((pk_z, tmpl_asu / mx, sign, int(len(keep_a))))
+            by_sign[sign] = sign_templates
 
-        templates_asu.sort(key=lambda t: -t[0])
-        templates_asu = templates_asu[:max_divots]
+        # G10: Reserve at least max(1, max_divots // 4) slots per present sign so a crowded field of
+        # positive difference peaks never evicts genuine negative solvent-depletion divots.
+        pos_t = by_sign.get(+1.0, [])
+        neg_t = by_sign.get(-1.0, [])
+        if max_div >= 2 and pos_t and neg_t:
+            q_sign = max(1, max_div // 4)
+            n_pos_res = min(len(pos_t), q_sign)
+            n_neg_res = min(len(neg_t), q_sign)
+            templates_asu = list(pos_t[:n_pos_res]) + list(neg_t[:n_neg_res])
+            rem = list(pos_t[n_pos_res:]) + list(neg_t[n_neg_res:])
+            rem.sort(key=lambda t: -t[0])
+            templates_asu.extend(rem[:max(0, max_div - len(templates_asu))])
+            templates_asu.sort(key=lambda t: -t[0])
+        else:
+            templates_asu = list(pos_t) + list(neg_t)
+            templates_asu.sort(key=lambda t: -t[0])
+            templates_asu = templates_asu[:max_div]
         self.K = len(templates_asu)
         self.Psi_asu = np.stack([t[1] for t in templates_asu], axis=0) if self.K else np.zeros((0, cgrid.n_asu))
         self.meta = [(t[0], t[2], t[3]) for t in templates_asu]

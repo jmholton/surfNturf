@@ -191,7 +191,7 @@ def _synthetic_beta_barrel_pdb() -> str:
 class TestChemfitAndMicelle(unittest.TestCase):
     def test_chemfit_exact_sparse_equivalence_and_joint_fd_gradients(self):
         rng = np.random.default_rng(20261124)
-        spec, theta0 = load_saved_spec_and_theta("l2")
+        spec, theta0 = load_saved_spec_and_theta("v2_l2")
         adapter = CrystalChemAdapter(spec, theta0)
         th_zero, _ = adapter.theta_and_pullback(np.zeros(6))
         self.assertTrue(np.array_equal(th_zero, theta0))
@@ -317,10 +317,18 @@ class TestChemfitAndMicelle(unittest.TestCase):
                 Phi_O, Phi_H, st_H, _, ext = fast_build_asu_and_mobility(
                     grid, mem, bis, n_types=spec.n_types, include_hpol=spec.use_hpol,
                     include_tet_oz=spec.use_tet_oz, member_weights=wts, return_extra=True,
+                    include_cage=spec.use_cage, include_bintr=spec.use_bintr,
                 )
-                ds = SlimDatasetBundle("s", grid, 5.0, Phi_O, Phi_H, st_H, member_weights=wts, F_hbsol=ext["F_hbsol"])
+                ds = SlimDatasetBundle(
+                    "s", grid, 5.0, Phi_O, Phi_H, st_H, member_weights=wts, F_hbsol=ext["F_hbsol"],
+                    Cage_feats=ext["Cage_feats"], T_pin_asu=ext["T_pin_asu"], P_near_asu=ext["P_near_asu"],
+                )
+                if spec.use_bintr:
+                    from surfnturf.field import eval_bintr_asu_and_pullback
+                    _, _, _, _, _, _, _, psi_bi, _ = spec.unpack_ext(theta0)
+                    ds.B_intr_asu, _ = eval_bintr_asu_and_pullback(grid.n_asu, ds.T_pin_asu, ds.P_near_asu, psi_bi)
                 gO, gH, _, _ = compute_pmf_density_with_pullback(spec, ds, theta0, need_grad=False)
-                gh, _, _ = rend.render_and_pullback(gO, gH, wts, z_mob, compute_grad=False)
+                gh, _, _ = rend.render_and_pullback(gO, gH, wts, z_mob, compute_grad=False, b_intr_asu=ds.B_intr_asu)
                 s3 = np.maximum(grid.asu_to_full_3d(gh) * RHO_BULK, 0.0)
                 return H_a, Fc_a, solv_to_fpart(s3, cell.volume, H_a), ds
 

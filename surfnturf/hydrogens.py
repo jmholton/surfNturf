@@ -18,6 +18,25 @@ _STD_AA = {
     "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
 }
 
+_CTERM_AMIDE_CAPS = {"NHE", "NH2", "CT2"}
+
+_RESNAME_ALIASES = {
+    "HSD": "HID", "HSE": "HIE", "HSP": "HIP",
+    "CHID": "HID", "CHIE": "HIE", "CHIP": "HIP", "CHIS": "HIS",
+    "NHID": "HID", "NHIE": "HIE", "NHIP": "HIP", "NHIS": "HIS",
+    "ASH": "ASP", "GLH": "GLU", "LYN": "LYS", "CYM": "CYS",
+}
+
+
+def _canon_aa_resname(rname: str, has_ca: bool = True) -> str:
+    r = rname.strip().upper()
+    if r in _RESNAME_ALIASES:
+        return _RESNAME_ALIASES[r]
+    if has_ca and len(r) == 4 and r[0] in ("N", "C") and r[1:] in _STD_AA:
+        return r[1:]
+    return r
+
+
 _STD_NA = {"A", "C", "G", "U", "DA", "DC", "DG", "DT", "ADE", "CYT", "GUA", "URI", "THY"}
 
 _METALS = {
@@ -36,8 +55,14 @@ _DONOR_N = {
 
 
 def _is_donor_n(rname, aname):
-    """True for backbone amide N and side-chain/base N that carry H in every standard protonation state."""
-    return (aname == "N" and rname in _STD_AA) or aname in _DONOR_N.get(rname, ())
+    """True for backbone amide N, C-terminal amide N/NXT, and side-chain/base N that carry H in standard states."""
+    rn_u = rname.strip().upper()
+    rn_c = _canon_aa_resname(rn_u, has_ca=True)
+    return (
+        (aname == "N" and (rn_c in _STD_AA or rn_u in _CTERM_AMIDE_CAPS))
+        or aname == "NXT"
+        or aname in _DONOR_N.get(rn_c, ())
+    )
 
 
 # Standard X-ray electron-cloud riding bond lengths (matching phenix.reduce / cctbx defaults)
@@ -417,7 +442,9 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
         def _near_metal(pos_arr, cutoff=2.45):
             return (metal_tree is not None) and (metal_tree.query(pos_arr)[0] <= cutoff)
 
-        if rname in _STD_AA:
+        rname_c = _canon_aa_resname(rname, has_ca=("CA" in amap))
+
+        if rname_c in _STD_AA:
             # 1. Backbone N
             if "N" in amap and "CA" in amap and not _has_h("N") and not _near_metal(amap["N"][0], 2.35):
                 n_pos, n_li, n_b = amap["N"]
@@ -433,7 +460,7 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                     d_nbrs, i_nbrs = hv_tree.query(n_pos, k=min(4, len(hv_xyz)))
                     extra_cov = [
                         i_n for d_n, i_n in zip(np.atleast_1d(d_nbrs), np.atleast_1d(i_nbrs))
-                        if 0.4 < d_n <= 1.65 and i_n != amap["CA"][1] and (rname != "PRO" or "CD" not in amap or i_n != amap["CD"][1])
+                        if 0.4 < d_n <= 1.65 and i_n != amap["CA"][1] and (rname_c != "PRO" or "CD" not in amap or i_n != amap["CD"][1])
                     ]
                     if extra_cov:
                         c_prev_pos = hv_xyz[extra_cov[0]]
@@ -442,7 +469,8 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                 # an amide N with no H, since its in-plane H direction is undefined without C(i-1).
                 n_terminus = False
                 if c_prev_pos is None:
-                    if b_idx == 0 or (not same_chain) or res_maps[b_idx - 1][3] not in _STD_AA:
+                    prev_rc = _canon_aa_resname(res_maps[b_idx - 1][3], has_ca=("CA" in res_maps[b_idx - 1][5])) if b_idx > 0 else ""
+                    if b_idx == 0 or (not same_chain) or prev_rc not in _STD_AA:
                         n_terminus = True
                     else:
                         try:
@@ -450,7 +478,7 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                         except (TypeError, ValueError):
                             n_terminus = False
 
-                if rname == "PRO":
+                if rname_c == "PRO":
                     if c_prev_pos is None and n_terminus and "CD" in amap:
                         pair = _sp3_methylene(n_pos, ca_pos, amap["CD"][0], d=D_NH_SP3)
                         if pair is not None:
@@ -471,7 +499,7 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
             # 2. Backbone CA (HA or GLY HA2/HA3)
             if "CA" in amap and "N" in amap and "C" in amap and not _has_h("CA"):
                 ca_pos, _, ca_b = amap["CA"]
-                if rname == "GLY":
+                if rname_c == "GLY":
                     pair = _sp3_methylene(ca_pos, amap["N"][0], amap["C"][0], d=D_CH_2)
                     if pair is not None:
                         out_atoms.append(_mrec("HA2", pair[0], ca_b))
@@ -482,19 +510,19 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                         out_atoms.append(_mrec("HA", ha, ca_b))
 
             # 3. Sidechain methines (VAL/ILE/THR CB, LEU CG)
-            if rname in ("VAL", "ILE", "THR") and "CB" in amap and not _has_h("CB"):
-                tri_names = {"VAL": ("CA", "CG1", "CG2"), "ILE": ("CA", "CG1", "CG2"), "THR": ("CA", "OG1", "CG2")}[rname]
+            if rname_c in ("VAL", "ILE", "THR") and "CB" in amap and not _has_h("CB"):
+                tri_names = {"VAL": ("CA", "CG1", "CG2"), "ILE": ("CA", "CG1", "CG2"), "THR": ("CA", "OG1", "CG2")}[rname_c]
                 if all(k in amap for k in tri_names):
                     hb = _sp3_methine(amap["CB"][0], amap[tri_names[0]][0], amap[tri_names[1]][0], amap[tri_names[2]][0], d=D_CH_1)
                     if hb is not None:
                         out_atoms.append(_mrec("HB", hb, amap["CB"][2]))
-            if rname == "LEU" and "CG" in amap and not _has_h("CG") and all(k in amap for k in ("CB", "CD1", "CD2")):
+            if rname_c == "LEU" and "CG" in amap and not _has_h("CG") and all(k in amap for k in ("CB", "CD1", "CD2")):
                 hg = _sp3_methine(amap["CG"][0], amap["CB"][0], amap["CD1"][0], amap["CD2"][0], d=D_CH_1)
                 if hg is not None:
                     out_atoms.append(_mrec("HG", hg, amap["CG"][2]))
 
             # 4. Sidechain methylenes (CH2)
-            for c_nm, n1_nm, n2_nm, (hn1, hn2) in _SIDECHAIN_CH2.get(rname, ()):
+            for c_nm, n1_nm, n2_nm, (hn1, hn2) in _SIDECHAIN_CH2.get(rname_c, ()):
                 if c_nm in amap and n1_nm in amap and n2_nm in amap and not _has_h(c_nm):
                     pair = _sp3_methylene(amap[c_nm][0], amap[n1_nm][0], amap[n2_nm][0], d=D_CH_2)
                     if pair is not None:
@@ -502,7 +530,7 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                         out_atoms.append(_mrec(hn2, pair[1], amap[c_nm][2]))
 
             # 5. Sidechain methyls (CH3)
-            for c_nm, p_nm, ref_nm, (hn1, hn2, hn3) in _SIDECHAIN_CH3.get(rname, ()):
+            for c_nm, p_nm, ref_nm, (hn1, hn2, hn3) in _SIDECHAIN_CH3.get(rname_c, ()):
                 if c_nm in amap and p_nm in amap and not _has_h(c_nm):
                     ref_p = amap[ref_nm][0] if ref_nm in amap else None
                     tri = _sp3_rotor3(amap[c_nm][0], amap[p_nm][0], ref_p, d=D_CH_3)
@@ -511,33 +539,33 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                             out_atoms.append(_mrec(hn, hp, amap[c_nm][2]))
 
             # 6. Aromatic ring C-H
-            for c_nm, n1_nm, n2_nm, hn in _SIDECHAIN_AR_CH.get(rname, ()):
+            for c_nm, n1_nm, n2_nm, hn in _SIDECHAIN_AR_CH.get(rname_c, ()):
                 if c_nm in amap and n1_nm in amap and n2_nm in amap and not _has_h(c_nm):
                     hp = _sp2_bisector(amap[c_nm][0], amap[n1_nm][0], amap[n2_nm][0], d=D_CH_AR)
                     if hp is not None:
                         out_atoms.append(_mrec(hn, hp, amap[c_nm][2]))
 
             # 7. Sidechain polar & cationic N-H / O-H / S-H
-            if rname == "ASN" and "ND2" in amap and "CG" in amap and "OD1" in amap and not _has_h("ND2"):
+            if rname_c == "ASN" and "ND2" in amap and "CG" in amap and "OD1" in amap and not _has_h("ND2"):
                 nh2 = _sp2_nh2(amap["ND2"][0], amap["CG"][0], amap["OD1"][0], d=D_NH_SP2)
                 if nh2 is not None:
                     out_atoms.append(_mrec("HD21", nh2[0], amap["ND2"][2]))
                     out_atoms.append(_mrec("HD22", nh2[1], amap["ND2"][2]))
 
-            elif rname == "GLN" and "NE2" in amap and "CD" in amap and "OE1" in amap and not _has_h("NE2"):
+            elif rname_c == "GLN" and "NE2" in amap and "CD" in amap and "OE1" in amap and not _has_h("NE2"):
                 nh2 = _sp2_nh2(amap["NE2"][0], amap["CD"][0], amap["OE1"][0], d=D_NH_SP2)
                 if nh2 is not None:
                     out_atoms.append(_mrec("HE21", nh2[0], amap["NE2"][2]))
                     out_atoms.append(_mrec("HE22", nh2[1], amap["NE2"][2]))
 
-            elif rname == "LYS" and "NZ" in amap and "CE" in amap and not _has_h("NZ") and not _near_metal(amap["NZ"][0]):
+            elif rname_c == "LYS" and rname != "LYN" and "NZ" in amap and "CE" in amap and not _has_h("NZ") and not _near_metal(amap["NZ"][0]):
                 ref_p = amap["CD"][0] if "CD" in amap else None
                 tri = _sp3_rotor3(amap["NZ"][0], amap["CE"][0], ref_p, d=D_NH_SP3)
                 if tri is not None:
                     for hn, hp in zip(("HZ1", "HZ2", "HZ3"), tri):
                         out_atoms.append(_mrec(hn, hp, amap["NZ"][2]))
 
-            elif rname == "ARG":
+            elif rname_c == "ARG":
                 if "NE" in amap and "CD" in amap and "CZ" in amap and not _has_h("NE"):
                     he = _sp2_bisector(amap["NE"][0], amap["CD"][0], amap["CZ"][0], d=D_NH_SP2)
                     if he is not None:
@@ -549,12 +577,12 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                             out_atoms.append(_mrec(h1_nm, nh2[0], amap[nh_nm][2]))
                             out_atoms.append(_mrec(h2_nm, nh2[1], amap[nh_nm][2]))
 
-            elif rname == "TRP" and "NE1" in amap and "CD1" in amap and "CE2" in amap and not _has_h("NE1"):
+            elif rname_c == "TRP" and "NE1" in amap and "CD1" in amap and "CE2" in amap and not _has_h("NE1"):
                 he1 = _sp2_bisector(amap["NE1"][0], amap["CD1"][0], amap["CE2"][0], d=D_NH_SP2)
                 if he1 is not None:
                     out_atoms.append(_mrec("HE1", he1, amap["NE1"][2]))
 
-            elif rname in ("HIS", "HID", "HIE", "HIP"):
+            elif rname_c in ("HIS", "HID", "HIE", "HIP"):
                 has_nd1_h = _has_h("ND1")
                 has_ne2_h = _has_h("NE2")
                 hd1_cand = (
@@ -567,15 +595,15 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                     if ("NE2" in amap and "CD2" in amap and "CE1" in amap and not has_ne2_h and not _near_metal(amap["NE2"][0]))
                     else None
                 )
-                if rname == "HIP":
+                if rname_c == "HIP":
                     if hd1_cand is not None:
                         out_atoms.append(_mrec("HD1", hd1_cand, amap["ND1"][2]))
                     if he2_cand is not None:
                         out_atoms.append(_mrec("HE2", he2_cand, amap["NE2"][2]))
-                elif rname == "HID":
+                elif rname_c == "HID":
                     if hd1_cand is not None:
                         out_atoms.append(_mrec("HD1", hd1_cand, amap["ND1"][2]))
-                elif rname == "HIE":
+                elif rname_c == "HIE":
                     if he2_cand is not None:
                         out_atoms.append(_mrec("HE2", he2_cand, amap["NE2"][2]))
                 elif not has_nd1_h and not has_ne2_h:
@@ -602,25 +630,25 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                     elif he2_cand is not None:
                         out_atoms.append(_mrec("HE2", he2_cand, amap["NE2"][2]))
 
-            elif rname == "SER" and "OG" in amap and "CB" in amap and not _has_h("OG") and not _near_metal(amap["OG"][0]):
+            elif rname_c == "SER" and "OG" in amap and "CB" in amap and not _has_h("OG") and not _near_metal(amap["OG"][0]):
                 ref_p = amap["CA"][0] if "CA" in amap else None
                 hg = _best_rotatable_xh(amap["OG"][0], amap["CB"][0], ref_p, D_OH, 109.5, acc_tree, acc_xyz, hv_tree)
                 if hg is not None:
                     out_atoms.append(_mrec("HG", hg, amap["OG"][2]))
 
-            elif rname == "THR" and "OG1" in amap and "CB" in amap and not _has_h("OG1") and not _near_metal(amap["OG1"][0]):
+            elif rname_c == "THR" and "OG1" in amap and "CB" in amap and not _has_h("OG1") and not _near_metal(amap["OG1"][0]):
                 ref_p = amap["CA"][0] if "CA" in amap else None
                 hg1 = _best_rotatable_xh(amap["OG1"][0], amap["CB"][0], ref_p, D_OH, 109.5, acc_tree, acc_xyz, hv_tree)
                 if hg1 is not None:
                     out_atoms.append(_mrec("HG1", hg1, amap["OG1"][2]))
 
-            elif rname == "TYR" and "OH" in amap and "CZ" in amap and not _has_h("OH") and not _near_metal(amap["OH"][0]):
+            elif rname_c == "TYR" and "OH" in amap and "CZ" in amap and not _has_h("OH") and not _near_metal(amap["OH"][0]):
                 ref_p = amap["CE1"][0] if "CE1" in amap else None
                 hh = _best_rotatable_xh(amap["OH"][0], amap["CZ"][0], ref_p, D_OH, 109.5, acc_tree, acc_xyz, hv_tree, planar_bias=True)
                 if hh is not None:
                     out_atoms.append(_mrec("HH", hh, amap["OH"][2]))
 
-            elif rname == "CYS" and "SG" in amap and "CB" in amap and not _has_h("SG"):
+            elif rname_c == "CYS" and rname != "CYM" and "SG" in amap and "CB" in amap and not _has_h("SG"):
                 sg_pos = amap["SG"][0]
                 # Only protonate free thiol SG when no disulfide/metal partner sits within 2.50 A
                 near_sm = sm_xyz[sm_tree.query_ball_point(sg_pos, 2.50)] if sm_tree is not None else np.zeros((0, 3))
@@ -630,6 +658,55 @@ def complete_conformer_hydrogens(atoms_list, mode="auto"):
                     hg = _best_rotatable_xh(sg_pos, amap["CB"][0], ref_p, D_SH, 96.0, acc_tree, acc_xyz, hv_tree)
                     if hg is not None:
                         out_atoms.append(_mrec("HG", hg, amap["SG"][2]))
+
+            # 8. Intra-residue C-terminal amide nitrogen NXT -> HXT1, HXT2
+            if "NXT" in amap and "C" in amap and not _has_h("NXT") and not _near_metal(amap["NXT"][0], 2.35):
+                ref_o = (
+                    amap["O"][0] if "O" in amap
+                    else (amap["OXT"][0] if "OXT" in amap else (amap["CA"][0] if "CA" in amap else None))
+                )
+                if ref_o is not None:
+                    nh2_ct = _sp2_nh2(amap["NXT"][0], amap["C"][0], ref_o, d=D_NH_SP2)
+                    if nh2_ct is not None:
+                        out_atoms.append(_mrec("HXT1", nh2_ct[0], amap["NXT"][2]))
+                        out_atoms.append(_mrec("HXT2", nh2_ct[1], amap["NXT"][2]))
+
+        elif rname in _CTERM_AMIDE_CAPS:
+            # Standalone C-terminal primary amide cap residue (NHE / NH2 / CT2) bonded to C(i-1)
+            if "N" in amap and not _has_h("N") and not _near_metal(amap["N"][0], 2.35):
+                n_pos, n_li, n_b = amap["N"]
+                c_pos = None
+                ref_pos = None
+                if b_idx > 0 and chain_id == res_maps[b_idx - 1][0]:
+                    pmap = res_maps[b_idx - 1][5]
+                    if "C" in pmap and _bonded(pmap["C"][0], n_pos, 1.68):
+                        c_pos = pmap["C"][0]
+                        ref_pos = (
+                            pmap["O"][0] if "O" in pmap
+                            else (pmap["OXT"][0] if "OXT" in pmap else (pmap["CA"][0] if "CA" in pmap else None))
+                        )
+                if c_pos is None:
+                    d_nb, i_nb = hv_tree.query(n_pos, k=min(4, len(hv_xyz)))
+                    cov_c = [
+                        int(i_k) for d_k, i_k in zip(np.atleast_1d(d_nb), np.atleast_1d(i_nb))
+                        if 0.4 < d_k <= 1.68 and int(i_k) != n_li
+                    ]
+                    if cov_c:
+                        c_li = cov_c[0]
+                        c_pos = hv_xyz[c_li]
+                        d_c2, i_c2 = hv_tree.query(c_pos, k=min(5, len(hv_xyz)))
+                        ref_cands = [
+                            hv_xyz[int(i_k)] for d_k, i_k in zip(np.atleast_1d(d_c2), np.atleast_1d(i_c2))
+                            if 0.4 < d_k <= 1.68 and int(i_k) not in (c_li, n_li)
+                        ]
+                        if ref_cands:
+                            ref_pos = ref_cands[0]
+                if c_pos is not None and ref_pos is not None:
+                    nh2_cap = _sp2_nh2(n_pos, c_pos, ref_pos, d=D_NH_SP2)
+                    if nh2_cap is not None:
+                        h1_nm, h2_nm = ("H1", "H2") if rname == "NH2" else ("HN1", "HN2")
+                        out_atoms.append(_mrec(h1_nm, nh2_cap[0], n_b))
+                        out_atoms.append(_mrec(h2_nm, nh2_cap[1], n_b))
 
         elif rname in _STD_NA:
             # Nucleobase polar NH / NH2 + aromatic/methyl C-H + ribose/deoxyribose C-H + RNA 2'-OH
