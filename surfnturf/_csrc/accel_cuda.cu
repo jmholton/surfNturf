@@ -52,7 +52,9 @@
 #define SNF_COND_W0      0.75
 
 #define SNF_N_BLEVELS    13
+#define SNF_MAX_TYPES    32
 #define SNF_MAX_BATCH    28
+#define SNF_MAX_CACHED_PLANS 6
 
 #define SNF_CUDA_CHECK(call)                                           \
     do {                                                               \
@@ -67,6 +69,24 @@
         cufftResult _res = (call);                                     \
         if (_res != CUFFT_SUCCESS) {                                   \
             return 1000 + (int)_res;                                   \
+        }                                                              \
+    } while (0)
+
+#define SNF_CUDA_GOTO(call, rc_var, label)                             \
+    do {                                                               \
+        cudaError_t _err = (call);                                     \
+        if (_err != cudaSuccess) {                                     \
+            (rc_var) = (int)_err;                                      \
+            goto label;                                                \
+        }                                                              \
+    } while (0)
+
+#define SNF_CUFFT_GOTO(call, rc_var, label)                            \
+    do {                                                               \
+        cufftResult _res = (call);                                     \
+        if (_res != CUFFT_SUCCESS) {                                   \
+            (rc_var) = 1000 + (int)_res;                               \
+            goto label;                                                \
         }                                                              \
     } while (0)
 
@@ -232,11 +252,13 @@ struct SnfCudaGridCtx {
     cufftDoubleComplex *d_kcav;   /* [ncplx] */
     double n_cav_bulk;
 
-    /* Cached cuFFT Plans */
+    /* Cached cuFFT Plans (B=1 permanent; B>=2 LRU-bounded at SNF_MAX_CACHED_PLANS) */
     bool has_d2z[SNF_MAX_BATCH + 1];
     cufftHandle plan_d2z[SNF_MAX_BATCH + 1];
     bool has_z2d[SNF_MAX_BATCH + 1];
     cufftHandle plan_z2d[SNF_MAX_BATCH + 1];
+    uint64_t plan_stamp[SNF_MAX_BATCH + 1];
+    uint64_t plan_clock;
     bool has_z2z_1;
     cufftHandle plan_z2z_1;
 
@@ -261,6 +283,25 @@ static int ensure_batch_plans_and_scratch(SnfCudaGridCtx *ctx, int B) {
     int r_dist = (int)ctx->nvox;
     int c_dist = (int)ctx->ncplx;
 
+    if (B >= 2 && (!ctx->has_d2z[B] || !ctx->has_z2d[B])) {
+        int active_b2 = 0;
+        int oldest_b = -1;
+        uint64_t oldest_ts = ~((uint64_t)0);
+        for (int k = 2; k <= SNF_MAX_BATCH; ++k) {
+            if (ctx->has_d2z[k] || ctx->has_z2d[k]) {
+                active_b2++;
+                if (ctx->plan_stamp[k] < oldest_ts) {
+                    oldest_ts = ctx->plan_stamp[k];
+                    oldest_b = k;
+                }
+            }
+        }
+        if (active_b2 >= SNF_MAX_CACHED_PLANS && oldest_b >= 2 && oldest_b != B) {
+            if (ctx->has_d2z[oldest_b]) { cufftDestroy(ctx->plan_d2z[oldest_b]); ctx->has_d2z[oldest_b] = false; }
+            if (ctx->has_z2d[oldest_b]) { cufftDestroy(ctx->plan_z2d[oldest_b]); ctx->has_z2d[oldest_b] = false; }
+        }
+    }
+
     if (!ctx->has_d2z[B]) {
         if (B == 1) {
             SNF_CUFFT_CHECK(cufftPlan3d(&ctx->plan_d2z[1], ctx->nu, ctx->nv, ctx->nw, CUFFT_D2Z));
@@ -281,11 +322,21 @@ static int ensure_batch_plans_and_scratch(SnfCudaGridCtx *ctx, int B) {
         }
         ctx->has_z2d[B] = true;
     }
+    ctx->plan_stamp[B] = ++ctx->plan_clock;
     if (B > ctx->batch_cap) {
-        if (ctx->d_batch_r) { cudaFree(ctx->d_batch_r); ctx->d_batch_r = NULL; }
-        if (ctx->d_batch_c) { cudaFree(ctx->d_batch_c); ctx->d_batch_c = NULL; }
-        SNF_CUDA_CHECK(cudaMalloc(&ctx->d_batch_r, (size_t)B * (size_t)ctx->nvox * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMalloc(&ctx->d_batch_c, (size_t)B * (size_t)ctx->ncplx * sizeof(cufftDoubleComplex)));
+        double *new_r = NULL;
+        cufftDoubleComplex *new_c = NULL;
+        cudaError_t e1 = cudaMalloc(&new_r, (size_t)B * (size_t)ctx->nvox * sizeof(double));
+        if (e1 != cudaSuccess) return (int)e1;
+        cudaError_t e2 = cudaMalloc(&new_c, (size_t)B * (size_t)ctx->ncplx * sizeof(cufftDoubleComplex));
+        if (e2 != cudaSuccess) {
+            cudaFree(new_r);
+            return (int)e2;
+        }
+        if (ctx->d_batch_r) cudaFree(ctx->d_batch_r);
+        if (ctx->d_batch_c) cudaFree(ctx->d_batch_c);
+        ctx->d_batch_r = new_r;
+        ctx->d_batch_c = new_c;
         ctx->batch_cap = B;
     }
     return 0;
@@ -725,67 +776,78 @@ __global__ static void k_scale_inplace(double *arr, double scale, int64_t n) {
 
 SNF_EXPORT int snf_cuda_asu_to_full(void *ctx_ptr, const double *h_asu, double *h_full) {
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
-    double *d_asu = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_asu, (size_t)ctx->n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMemcpy(d_asu, h_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice));
+    int rc = 0;
     int nb = (int)((ctx->nvox + 255) / 256);
+    double *d_asu = NULL;
+    SNF_CUDA_GOTO(cudaMalloc(&d_asu, (size_t)ctx->n_asu * sizeof(double)), rc, cleanup_atf);
+    SNF_CUDA_GOTO(cudaMemcpy(d_asu, h_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_atf);
     k_asu_to_full<<<nb, 256>>>(d_asu, ctx->d_full_to_asu, 1.0, ctx->d_scratch_r1, ctx->nvox);
-    SNF_CUDA_CHECK(cudaMemcpy(h_full, ctx->d_scratch_r1, (size_t)ctx->nvox * sizeof(double), cudaMemcpyDeviceToHost));
-    cudaFree(d_asu);
-    return 0;
+    SNF_CUDA_GOTO(cudaMemcpy(h_full, ctx->d_scratch_r1, (size_t)ctx->nvox * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_atf);
+    rc = (int)cudaGetLastError();
+cleanup_atf:
+    if (d_asu) cudaFree(d_asu);
+    return rc;
 }
 
 SNF_EXPORT int snf_cuda_full_to_asu_grad(void *ctx_ptr, const double *h_full, double *h_grad) {
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
-    double *d_out = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_out, (size_t)ctx->n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMemcpy(ctx->d_scratch_r1, h_full, (size_t)ctx->nvox * sizeof(double), cudaMemcpyHostToDevice));
+    int rc = 0;
     int nb = (int)((ctx->n_asu + 255) / 256);
+    double *d_out = NULL;
+    SNF_CUDA_GOTO(cudaMalloc(&d_out, (size_t)ctx->n_asu * sizeof(double)), rc, cleanup_ftag);
+    SNF_CUDA_GOTO(cudaMemcpy(ctx->d_scratch_r1, h_full, (size_t)ctx->nvox * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_ftag);
     k_full_to_asu_grad<<<nb, 256>>>(ctx->d_scratch_r1, ctx->d_orbit_offsets, ctx->d_orbit_order, 1.0, d_out, ctx->n_asu);
-    SNF_CUDA_CHECK(cudaMemcpy(h_grad, d_out, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-    cudaFree(d_out);
-    return 0;
+    SNF_CUDA_GOTO(cudaMemcpy(h_grad, d_out, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_ftag);
+    rc = (int)cudaGetLastError();
+cleanup_ftag:
+    if (d_out) cudaFree(d_out);
+    return rc;
 }
 
 SNF_EXPORT int snf_cuda_full_to_asu_mean(void *ctx_ptr, const double *h_full, double *h_mean) {
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
-    double *d_out = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_out, (size_t)ctx->n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMemcpy(ctx->d_scratch_r1, h_full, (size_t)ctx->nvox * sizeof(double), cudaMemcpyHostToDevice));
+    int rc = 0;
     int nb = (int)((ctx->n_asu + 255) / 256);
+    double *d_out = NULL;
+    SNF_CUDA_GOTO(cudaMalloc(&d_out, (size_t)ctx->n_asu * sizeof(double)), rc, cleanup_ftam);
+    SNF_CUDA_GOTO(cudaMemcpy(ctx->d_scratch_r1, h_full, (size_t)ctx->nvox * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_ftam);
     k_full_to_asu_mean<<<nb, 256>>>(ctx->d_scratch_r1, ctx->d_orbit_offsets, ctx->d_orbit_order, ctx->d_orbit_mult, 1.0, d_out, ctx->n_asu);
-    SNF_CUDA_CHECK(cudaMemcpy(h_mean, d_out, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-    cudaFree(d_out);
-    return 0;
+    SNF_CUDA_GOTO(cudaMemcpy(h_mean, d_out, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_ftam);
+    rc = (int)cudaGetLastError();
+cleanup_ftam:
+    if (d_out) cudaFree(d_out);
+    return rc;
 }
 
 SNF_EXPORT int snf_cuda_smooth_asu(void *ctx_ptr, const double *h_in_asu,
                                    double B_smooth, int is_adjoint, double *h_out_asu) {
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
-    double *d_asu = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_asu, (size_t)ctx->n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMemcpy(d_asu, h_in_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice));
-
+    int rc = 0;
     int nb_v = (int)((ctx->nvox + 255) / 256);
     int nb_c = (int)((ctx->ncplx + 255) / 256);
     int nb_p = (int)((ctx->n_asu + 255) / 256);
+    double inv_n = 1.0 / (double)ctx->nvox;
+    double *d_asu = NULL;
+    SNF_CUDA_GOTO(cudaMalloc(&d_asu, (size_t)ctx->n_asu * sizeof(double)), rc, cleanup_sm);
+    SNF_CUDA_GOTO(cudaMemcpy(d_asu, h_in_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_sm);
 
     if (is_adjoint) {
         k_asu_div_mult_to_full<<<nb_v, 256>>>(d_asu, ctx->d_orbit_mult, ctx->d_full_to_asu, 1.0, ctx->d_scratch_r1, ctx->nvox);
     } else {
         k_asu_to_full<<<nb_v, 256>>>(d_asu, ctx->d_full_to_asu, 1.0, ctx->d_scratch_r1, ctx->nvox);
     }
-    SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1));
+    SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1), rc, cleanup_sm);
     k_mul_gauss_cplx<<<nb_c, 256>>>(ctx->d_scratch_c1, ctx->d_stol2, B_smooth, ctx->ncplx);
-    SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c1, ctx->d_scratch_r2));
+    SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c1, ctx->d_scratch_r2), rc, cleanup_sm);
 
-    double inv_n = 1.0 / (double)ctx->nvox;
     k_gather_asu_reps<<<nb_p, 256>>>(
         ctx->d_scratch_r2, ctx->d_asu_reps, ctx->d_orbit_mult, is_adjoint ? 1 : 0, inv_n, d_asu, ctx->n_asu
     );
-    SNF_CUDA_CHECK(cudaMemcpy(h_out_asu, d_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-    cudaFree(d_asu);
-    return 0;
+    SNF_CUDA_GOTO(cudaMemcpy(h_out_asu, d_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_sm);
+    rc = (int)cudaGetLastError();
+cleanup_sm:
+    if (d_asu) cudaFree(d_asu);
+    return rc;
 }
 
 SNF_EXPORT int snf_cuda_blur_single_b_fwd(
@@ -793,40 +855,42 @@ SNF_EXPORT int snf_cuda_blur_single_b_fwd(
     double B_map, double *h_rho_3d, double *h_ghat_asu
 ) {
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
-    double *d_asu = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_asu, (size_t)ctx->n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMemcpy(d_asu, h_gO_bar, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice));
-
+    int rc = 0;
     int nb_v = (int)((ctx->nvox + 255) / 256);
     int nb_c = (int)((ctx->ncplx + 255) / 256);
     int nb_p = (int)((ctx->n_asu + 255) / 256);
+    double inv_n = 1.0 / (double)ctx->nvox;
+    double *d_asu = NULL;
+    SNF_CUDA_GOTO(cudaMalloc(&d_asu, (size_t)ctx->n_asu * sizeof(double)), rc, cleanup_bsb);
+    SNF_CUDA_GOTO(cudaMemcpy(d_asu, h_gO_bar, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_bsb);
 
     k_asu_to_full<<<nb_v, 256>>>(d_asu, ctx->d_full_to_asu, ctx->n_bulk, ctx->d_scratch_r1, ctx->nvox);
-    SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1));
+    SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1), rc, cleanup_bsb);
     k_water_blur_accum<<<nb_c, 256>>>(ctx->d_scratch_c2, ctx->d_scratch_c1, ctx->d_f_water_0, ctx->d_stol2, B_map, 0, ctx->ncplx);
 
     if (h_gH_bar) {
-        SNF_CUDA_CHECK(cudaMemcpy(d_asu, h_gH_bar, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice));
+        SNF_CUDA_GOTO(cudaMemcpy(d_asu, h_gH_bar, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_bsb);
         k_asu_to_full<<<nb_v, 256>>>(d_asu, ctx->d_full_to_asu, ctx->n_bulk, ctx->d_scratch_r1, ctx->nvox);
-        SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1));
+        SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1), rc, cleanup_bsb);
         k_water_blur_accum<<<nb_c, 256>>>(ctx->d_scratch_c2, ctx->d_scratch_c1, ctx->d_f_H_0, ctx->d_stol2, B_map, 1, ctx->ncplx);
     }
 
-    SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2));
-    double inv_n = 1.0 / (double)ctx->nvox;
+    SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2), rc, cleanup_bsb);
     k_scale_inplace<<<nb_v, 256>>>(ctx->d_scratch_r2, inv_n, ctx->nvox);
 
     if (h_rho_3d) {
-        SNF_CUDA_CHECK(cudaMemcpy(h_rho_3d, ctx->d_scratch_r2, (size_t)ctx->nvox * sizeof(double), cudaMemcpyDeviceToHost));
+        SNF_CUDA_GOTO(cudaMemcpy(h_rho_3d, ctx->d_scratch_r2, (size_t)ctx->nvox * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_bsb);
     }
     if (h_ghat_asu) {
         k_full_to_asu_mean<<<nb_p, 256>>>(
             ctx->d_scratch_r2, ctx->d_orbit_offsets, ctx->d_orbit_order, ctx->d_orbit_mult, 1.0 / 0.3344, d_asu, ctx->n_asu
         );
-        SNF_CUDA_CHECK(cudaMemcpy(h_ghat_asu, d_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost));
+        SNF_CUDA_GOTO(cudaMemcpy(h_ghat_asu, d_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_bsb);
     }
-    cudaFree(d_asu);
-    return 0;
+    rc = (int)cudaGetLastError();
+cleanup_bsb:
+    if (d_asu) cudaFree(d_asu);
+    return rc;
 }
 
 /* =========================================================================
@@ -848,7 +912,7 @@ __global__ static void k_eval_pmf_tensors(
     int nhf = 3 * SNF_N_HKNOTS;
     int two_type = (n_types == 2) ? 1 : 0;
 
-    double acc_o[13 * SNF_N_KNOTS];
+    double acc_o[SNF_MAX_TYPES * SNF_N_KNOTS];
     double acc_h[3 * SNF_N_HKNOTS];
     for (int j = 0; j < n_feat; ++j) acc_o[j] = 0.0;
     if (include_hpol) {
@@ -938,6 +1002,7 @@ SNF_EXPORT int snf_cuda_eval_pmf_tensors(
     int n_types, int include_hpol,
     float *h_phi_o, float *h_phi_h, float *h_steric_h
 ) {
+    if (n_types < 1 || n_types > SNF_MAX_TYPES) return -2;
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
     int64_t n_asu = ctx->n_asu;
     int n_feat = n_types * SNF_N_KNOTS;
@@ -1084,6 +1149,7 @@ SNF_EXPORT int snf_cuda_eval_pmf_direct(
     const double *w_pmf_pad, const double *w_h_pad,
     double *h_u, double *h_lst, double *h_rh
 ) {
+    if (n_types < 1 || n_types > SNF_MAX_TYPES) return -2;
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
     int64_t n_asu = ctx->n_asu;
     if (n_atoms <= 0) {
@@ -1528,83 +1594,106 @@ SNF_EXPORT int snf_cuda_eval_sol_hb(
     return (int)cudaGetLastError();
 }
 
-/* Shared-memory tiled exact global nearest-neighbor + 5.20 A mobility weights */
-__global__ static void k_eval_mobility_tiled(
-    const double *pts, int64_t n_asu,
+/* Cell-list 5.30 A mobility + chunked fallback d_min (eliminates O(n_asu*n_hv) WDDM timeout risk) */
+__global__ static void k_eval_mobility_cell(
+    const double *pts, int64_t p_offset, int64_t p_count,
     const double *sx_hv, const double *sb_hv, const int32_t *spol_hv, int64_t n_hv,
+    double ox, double oy, double oz, double inv_h,
+    int nx, int ny, int nz, int k_rad,
+    const int32_t *offsets, const int32_t *atoms,
     double *d_min_out, double *b_prot_out, double *b_tb32_out, double *n_teth_out
 ) {
-    __shared__ double sh_xyz[128 * 3];
-    __shared__ double sh_b[128];
-    __shared__ int32_t sh_pol[128];
+    int64_t loc = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (loc >= p_count) return;
+    int64_t p = p_offset + loc;
 
-    int tid = threadIdx.x;
-    int64_t p = (int64_t)blockIdx.x * 128 + tid;
-    bool valid_p = (p < n_asu);
-
-    double px = valid_p ? pts[3 * p + 0] : 0.0;
-    double py = valid_p ? pts[3 * p + 1] : 0.0;
-    double pz = valid_p ? pts[3 * p + 2] : 0.0;
+    double px = pts[3 * p + 0];
+    double py = pts[3 * p + 1];
+    double pz = pts[3 * p + 2];
 
     double best_d2 = 1e30;
-    double best_b = 12.0;
+    int64_t best_j = 0;
     double w_sum = 0.0, wb_sum = 0.0;
     double wtb_sum = 0.0, wbtb_sum = 0.0;
     double nteth = 0.0;
+    const double r_cell2 = 5.30 * 5.30;
     const double r_pair2 = 5.20 * 5.20;
 
-    for (int64_t t0 = 0; t0 < n_hv; t0 += 128) {
-        int64_t a = t0 + tid;
-        if (a < n_hv) {
-            sh_xyz[3 * tid + 0] = sx_hv[3 * a + 0];
-            sh_xyz[3 * tid + 1] = sx_hv[3 * a + 1];
-            sh_xyz[3 * tid + 2] = sx_hv[3 * a + 2];
-            sh_b[tid] = sb_hv[a];
-            sh_pol[tid] = spol_hv[a];
-        }
-        __syncthreads();
+    int cx = (int)floor((px - ox) * inv_h);
+    int cy = (int)floor((py - oy) * inv_h);
+    int cz = (int)floor((pz - oz) * inv_h);
 
-        if (valid_p) {
-            int tile_n = (int)((n_hv - t0 < 128) ? (n_hv - t0) : 128);
-            for (int j = 0; j < tile_n; ++j) {
-                double dx = px - sh_xyz[3 * j + 0];
-                double dy = py - sh_xyz[3 * j + 1];
-                double dz = pz - sh_xyz[3 * j + 2];
-                double d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < best_d2) {
-                    best_d2 = d2;
-                    best_b = sh_b[j];
-                }
-                if (d2 <= r_pair2) {
-                    double d = sqrt(d2);
-                    if (d <= 5.20) {
-                        double bi = sh_b[j];
-                        double dm24 = (d > 2.4) ? (d - 2.4) : 0.0;
-                        double w_c = exp(-dm24 / 0.65) * snf_d_sigmoid((3.8 - d) / 0.30);
-                        w_sum += w_c;
-                        wb_sum += w_c * bi;
+    int x0 = cx - k_rad; if (x0 < 0) x0 = 0;
+    int x1 = cx + k_rad; if (x1 >= nx) x1 = nx - 1;
+    int y0 = cy - k_rad; if (y0 < 0) y0 = 0;
+    int y1 = cy + k_rad; if (y1 >= ny) y1 = ny - 1;
+    int z0 = cz - k_rad; if (z0 < 0) z0 = 0;
+    int z1 = cz + k_rad; if (z1 >= nz) z1 = nz - 1;
 
-                        double w_tb = snf_d_sigmoid((3.2 - d) / 0.18);
-                        wtb_sum += w_tb;
-                        wbtb_sum += w_tb * bi;
+    for (int ix = x0; ix <= x1; ++ix) {
+        for (int iy = y0; iy <= y1; ++iy) {
+            int base_c = (ix * ny + iy) * nz;
+            for (int iz = z0; iz <= z1; ++iz) {
+                int c = base_c + iz;
+                int32_t k_beg = offsets[c];
+                int32_t k_end = offsets[c + 1];
+                for (int32_t idx = k_beg; idx < k_end; ++idx) {
+                    int32_t a = atoms[idx];
+                    double dx = px - sx_hv[3 * a + 0];
+                    double dy = py - sx_hv[3 * a + 1];
+                    double dz = pz - sx_hv[3 * a + 2];
+                    double d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_j = a;
+                    }
+                    if (d2 <= r_pair2) {
+                        double d = sqrt(d2);
+                        if (d <= 5.20) {
+                            double bi = sb_hv[a];
+                            double b_cl = (bi > 2.0) ? bi : 2.0;
+                            double inv_b = 20.0 / (b_cl + 10.0);
+                            double s_stiff = (spol_hv[a] ? 2.0 : 1.0) * (inv_b * inv_b);
 
-                        if (sh_pol[j]) {
-                            nteth += snf_d_sigmoid((3.25 - d) / 0.20)
-                                   * snf_d_sigmoid((d - 2.25) / 0.15);
+                            double dm24 = (d > 2.4) ? (d - 2.4) : 0.0;
+                            double w_c = exp(-dm24 / 0.65) * snf_d_sigmoid((3.8 - d) / 0.30) * s_stiff;
+                            w_sum += w_c;
+                            wb_sum += w_c * bi;
+
+                            double w_tb = snf_d_sigmoid((3.2 - d) / 0.18) * s_stiff;
+                            wtb_sum += w_tb;
+                            wbtb_sum += w_tb * bi;
+
+                            if (spol_hv[a]) {
+                                nteth += snf_d_sigmoid((3.25 - d) / 0.20)
+                                       * snf_d_sigmoid((d - 2.25) / 0.15);
+                            }
                         }
                     }
                 }
             }
         }
-        __syncthreads();
     }
 
-    if (valid_p) {
-        d_min_out[p] = sqrt(best_d2);
-        b_prot_out[p] = (wb_sum + 1e-3 * best_b) / (w_sum + 1e-3);
-        b_tb32_out[p] = (wbtb_sum + 1e-3 * best_b) / (wtb_sum + 1e-3);
-        n_teth_out[p] = nteth;
+    if (best_d2 > r_cell2) {
+        /* Exact global nearest neighbor only for distant bulk voxels (> 5.30 A) */
+        for (int64_t j = 0; j < n_hv; ++j) {
+            double dx = px - sx_hv[3 * j + 0];
+            double dy = py - sx_hv[3 * j + 1];
+            double dz = pz - sx_hv[3 * j + 2];
+            double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_j = j;
+            }
+        }
     }
+
+    double b_near = sb_hv[best_j];
+    d_min_out[p] = sqrt(best_d2);
+    b_prot_out[p] = (wb_sum + 1e-3 * b_near) / (w_sum + 1e-3);
+    b_tb32_out[p] = (wbtb_sum + 1e-3 * b_near) / (wtb_sum + 1e-3);
+    n_teth_out[p] = nteth;
 }
 
 SNF_EXPORT int snf_cuda_eval_mobility(
@@ -1624,40 +1713,48 @@ SNF_EXPORT int snf_cuda_eval_mobility(
         return 0;
     }
 
+    SnfGpuCellList gcl;
+    int rc = build_and_upload_cell_list(ctx, sx_hv, n_hv, 5.30, &gcl);
+    if (rc != 0) return rc;
+
     double *d_sx = NULL, *d_sb = NULL;
     int32_t *d_sp = NULL;
     double *d_dm = NULL, *d_bp = NULL, *d_tb = NULL, *d_nt = NULL;
 
-    cudaError_t err = cudaMalloc(&d_sx, (size_t)n_hv * 3 * sizeof(double));
-    if (err == cudaSuccess) err = cudaMalloc(&d_sb, (size_t)n_hv * sizeof(double));
-    if (err == cudaSuccess) err = cudaMalloc(&d_sp, (size_t)n_hv * sizeof(int32_t));
-    if (err == cudaSuccess) err = cudaMalloc(&d_dm, (size_t)n_asu * sizeof(double));
-    if (err == cudaSuccess) err = cudaMalloc(&d_bp, (size_t)n_asu * sizeof(double));
-    if (err == cudaSuccess) err = cudaMalloc(&d_tb, (size_t)n_asu * sizeof(double));
-    if (err == cudaSuccess) err = cudaMalloc(&d_nt, (size_t)n_asu * sizeof(double));
-    if (err != cudaSuccess) {
-        cudaFree(d_sx); cudaFree(d_sb); cudaFree(d_sp);
-        cudaFree(d_dm); cudaFree(d_bp); cudaFree(d_tb); cudaFree(d_nt);
-        return (int)err;
+    SNF_CUDA_GOTO(cudaMalloc(&d_sx, (size_t)n_hv * 3 * sizeof(double)), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMalloc(&d_sb, (size_t)n_hv * sizeof(double)), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMalloc(&d_sp, (size_t)n_hv * sizeof(int32_t)), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMalloc(&d_dm, (size_t)n_asu * sizeof(double)), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMalloc(&d_bp, (size_t)n_asu * sizeof(double)), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMalloc(&d_tb, (size_t)n_asu * sizeof(double)), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMalloc(&d_nt, (size_t)n_asu * sizeof(double)), rc, cleanup);
+
+    SNF_CUDA_GOTO(cudaMemcpy(d_sx, sx_hv, (size_t)n_hv * 3 * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMemcpy(d_sb, sb_hv, (size_t)n_hv * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMemcpy(d_sp, spol_hv, (size_t)n_hv * sizeof(int32_t), cudaMemcpyHostToDevice), rc, cleanup);
+
+    /* Launch in bounded chunks (<= 65536 ASU voxels/launch) so 1/32 FP64 consumer GPUs never hit WDDM TDR */
+    for (int64_t p0 = 0; p0 < n_asu; p0 += 65536) {
+        int64_t cnt = (n_asu - p0 < 65536) ? (n_asu - p0) : 65536;
+        int nb = (int)((cnt + 255) / 256);
+        k_eval_mobility_cell<<<nb, 256>>>(
+            ctx->d_asu_xyz, p0, cnt, d_sx, d_sb, d_sp, n_hv,
+            gcl.ox, gcl.oy, gcl.oz, gcl.inv_h, gcl.nx, gcl.ny, gcl.nz, gcl.k_rad,
+            gcl.d_offsets, gcl.d_atoms, d_dm, d_bp, d_tb, d_nt
+        );
     }
 
-    cudaMemcpy(d_sx, sx_hv, (size_t)n_hv * 3 * sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sb, sb_hv, (size_t)n_hv * sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sp, spol_hv, (size_t)n_hv * sizeof(int32_t), cudaMemcpyHostToDevice);
+    SNF_CUDA_GOTO(cudaMemcpy(h_d_min, d_dm, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMemcpy(h_b_prot, d_bp, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMemcpy(h_b_prot_tb32, d_tb, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup);
+    SNF_CUDA_GOTO(cudaMemcpy(h_n_tether, d_nt, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup);
+    rc = (int)cudaGetLastError();
 
-    int nb = (int)((n_asu + 127) / 128);
-    k_eval_mobility_tiled<<<nb, 128>>>(
-        ctx->d_asu_xyz, n_asu, d_sx, d_sb, d_sp, n_hv, d_dm, d_bp, d_tb, d_nt
-    );
-
-    cudaMemcpy(h_d_min, d_dm, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_b_prot, d_bp, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_b_prot_tb32, d_tb, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_n_tether, d_nt, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost);
-
+cleanup:
     cudaFree(d_sx); cudaFree(d_sb); cudaFree(d_sp);
     cudaFree(d_dm); cudaFree(d_bp); cudaFree(d_tb); cudaFree(d_nt);
-    return (int)cudaGetLastError();
+    free_gpu_cell_list(&gcl);
+    return rc;
 }
 
 /* =========================================================================
@@ -1951,26 +2048,27 @@ SNF_EXPORT int snf_cuda_oz_pauli_forward(
         if (use_oz && use_tet_oz && h_w_tet) for (int q = 0; q < 4; ++q) tape->w_tet[q] = h_w_tet[q];
     }
 
+    int rc = 0;
+    int nb_p = (int)((n_asu + 255) / 256);
+    int nb_v = (int)((nvox + 255) / 256);
+    int nb_c = (int)((ncplx + 255) / 256);
     double *d_U_sol = NULL, *d_mw = NULL, *d_g0_m = NULL, *d_g_cur_m = NULL, *d_g_cur_bar = NULL;
     double *d_s_open = NULL, *d_f_eff = NULL;
     cufftDoubleComplex *d_F_hbs = NULL, *d_F_xi = NULL;
     double *d_dU_cum = NULL, *d_dU_step_asu = NULL;
+    double *d_ncav_asu = NULL, *d_inv_D = NULL;
 
-    SNF_CUDA_CHECK(cudaMalloc(&d_U_sol, (size_t)M * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_mw, (size_t)M * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_g0_m, (size_t)M * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_g_cur_m, (size_t)M * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_g_cur_bar, (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMemcpy(d_U_sol, h_U_sol, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice));
-    SNF_CUDA_CHECK(cudaMemcpy(d_mw, h_mw, (size_t)M * sizeof(double), cudaMemcpyHostToDevice));
-
-    int nb_p = (int)((n_asu + 255) / 256);
-    int nb_v = (int)((nvox + 255) / 256);
-    int nb_c = (int)((ncplx + 255) / 256);
+    SNF_CUDA_GOTO(cudaMalloc(&d_U_sol, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_mw, (size_t)M * sizeof(double)), rc, cleanup_oz_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_g0_m, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_g_cur_m, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_g_cur_bar, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+    SNF_CUDA_GOTO(cudaMemcpy(d_U_sol, h_U_sol, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_oz_fwd);
+    SNF_CUDA_GOTO(cudaMemcpy(d_mw, h_mw, (size_t)M * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_oz_fwd);
 
     if (use_cond_oz) {
-        SNF_CUDA_CHECK(cudaMalloc(&d_s_open, (size_t)M * (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_f_eff, (size_t)n_asu * sizeof(double)));
+        SNF_CUDA_GOTO(cudaMalloc(&d_s_open, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+        SNF_CUDA_GOTO(cudaMalloc(&d_f_eff, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
         double sig_ref = 1.0 / (1.0 + exp(-SNF_COND_C0 / SNF_COND_W0));
         k_oz_cond_open<<<nb_p, 256>>>(d_U_sol, d_mw, M, n_asu, sig_ref, d_s_open, d_f_eff);
     }
@@ -1978,7 +2076,7 @@ SNF_EXPORT int snf_cuda_oz_pauli_forward(
     k_oz_activate_and_bar<<<nb_p, 256>>>(
         d_U_sol, NULL, d_mw, M, n_asu, use_langmuir, z0, alpha, NULL, d_g0_m, d_g_cur_bar
     );
-    SNF_CUDA_CHECK(cudaMemcpy(d_g_cur_m, d_g0_m, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToDevice));
+    SNF_CUDA_GOTO(cudaMemcpy(d_g_cur_m, d_g0_m, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToDevice), rc, cleanup_oz_fwd);
 
     if (use_oz) {
         int K = (k_steps > 1) ? k_steps : 1;
@@ -1992,12 +2090,12 @@ SNF_EXPORT int snf_cuda_oz_pauli_forward(
             w_frust = h_w_tet[0]; w_tcoop = h_w_tet[1]; w_nc = h_w_tet[2];
             beta_sol = snf_d_softplus(h_w_tet[3], 1.0);
             if (h_F_hbsol_cplx) {
-                SNF_CUDA_CHECK(cudaMalloc(&d_F_hbs, (size_t)ncplx * sizeof(cufftDoubleComplex)));
-                SNF_CUDA_CHECK(cudaMemcpy(d_F_hbs, h_F_hbsol_cplx, (size_t)ncplx * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice));
+                SNF_CUDA_GOTO(cudaMalloc(&d_F_hbs, (size_t)ncplx * sizeof(cufftDoubleComplex)), rc, cleanup_oz_fwd);
+                SNF_CUDA_GOTO(cudaMemcpy(d_F_hbs, h_F_hbsol_cplx, (size_t)ncplx * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice), rc, cleanup_oz_fwd);
                 if (need_grad) {
-                    SNF_CUDA_CHECK(cudaMalloc(&tape->d_rho_sol_3d, (size_t)nvox * sizeof(double)));
-                    SNF_CUDA_CHECK(cudaMemcpy(ctx->d_scratch_c1, d_F_hbs, (size_t)ncplx * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToDevice));
-                    SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c1, tape->d_rho_sol_3d));
+                    SNF_CUDA_GOTO(cudaMalloc(&tape->d_rho_sol_3d, (size_t)nvox * sizeof(double)), rc, cleanup_oz_fwd);
+                    SNF_CUDA_GOTO(cudaMemcpy(ctx->d_scratch_c1, d_F_hbs, (size_t)ncplx * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToDevice), rc, cleanup_oz_fwd);
+                    SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c1, tape->d_rho_sol_3d), rc, cleanup_oz_fwd);
                     k_scale_inplace<<<nb_v, 256>>>(tape->d_rho_sol_3d, inv_nvox, nvox);
                 }
             }
@@ -2011,35 +2109,35 @@ SNF_EXPORT int snf_cuda_oz_pauli_forward(
             }
         }
 
-        SNF_CUDA_CHECK(cudaMalloc(&d_F_xi, (size_t)ncplx * sizeof(cufftDoubleComplex)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_dU_cum, (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_dU_step_asu, (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMemset(d_dU_cum, 0, (size_t)n_asu * sizeof(double)));
+        SNF_CUDA_GOTO(cudaMalloc(&d_F_xi, (size_t)ncplx * sizeof(cufftDoubleComplex)), rc, cleanup_oz_fwd);
+        SNF_CUDA_GOTO(cudaMalloc(&d_dU_cum, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+        SNF_CUDA_GOTO(cudaMalloc(&d_dU_step_asu, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+        SNF_CUDA_GOTO(cudaMemset(d_dU_cum, 0, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
 
         if (need_grad) {
             tape->k_steps = K;
-            SNF_CUDA_CHECK(cudaMalloc(&tape->d_g_in_bar_s, (size_t)K * (size_t)n_asu * sizeof(double)));
-            SNF_CUDA_CHECK(cudaMalloc(&tape->d_psi_xi_s, (size_t)K * (size_t)n_oz * (size_t)nvox * sizeof(double)));
-            SNF_CUDA_CHECK(cudaMalloc(&tape->d_U_tot_s, (size_t)K * (size_t)M * (size_t)n_asu * sizeof(double)));
-            SNF_CUDA_CHECK(cudaMalloc(&tape->d_g_m_s, (size_t)K * (size_t)M * (size_t)n_asu * sizeof(double)));
+            SNF_CUDA_GOTO(cudaMalloc(&tape->d_g_in_bar_s, (size_t)K * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+            SNF_CUDA_GOTO(cudaMalloc(&tape->d_psi_xi_s, (size_t)K * (size_t)n_oz * (size_t)nvox * sizeof(double)), rc, cleanup_oz_fwd);
+            SNF_CUDA_GOTO(cudaMalloc(&tape->d_U_tot_s, (size_t)K * (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+            SNF_CUDA_GOTO(cudaMalloc(&tape->d_g_m_s, (size_t)K * (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
             if (use_tet_oz) {
-                SNF_CUDA_CHECK(cudaMalloc(&tape->d_tet9_s, (size_t)K * 9 * (size_t)nvox * sizeof(double)));
-                SNF_CUDA_CHECK(cudaMalloc(&tape->d_tet_cache4_s, (size_t)K * 4 * (size_t)nvox * sizeof(double)));
+                SNF_CUDA_GOTO(cudaMalloc(&tape->d_tet9_s, (size_t)K * 9 * (size_t)nvox * sizeof(double)), rc, cleanup_oz_fwd);
+                SNF_CUDA_GOTO(cudaMalloc(&tape->d_tet_cache4_s, (size_t)K * 4 * (size_t)nvox * sizeof(double)), rc, cleanup_oz_fwd);
             }
         }
 
         for (int s = 0; s < K; ++s) {
             if (need_grad) {
-                SNF_CUDA_CHECK(cudaMemcpy(
+                SNF_CUDA_GOTO(cudaMemcpy(
                     tape->d_g_in_bar_s + (size_t)s * n_asu, d_g_cur_bar, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToDevice
-                ));
+                ), rc, cleanup_oz_fwd);
             }
             k_oz_xi_to_full<<<nb_v, 256>>>(d_g_cur_bar, d_f_eff, use_cond_oz, ctx->d_full_to_asu, ctx->d_scratch_r1, nvox);
-            SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, d_F_xi));
+            SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, d_F_xi), rc, cleanup_oz_fwd);
 
             k_oz_mul_real_batch<<<nb_c, 256>>>(ctx->d_oz_kernels, d_F_xi, n_oz, ncplx, ctx->d_batch_c);
             double *d_psi_dst = need_grad ? (tape->d_psi_xi_s + (size_t)s * n_oz * nvox) : ctx->d_batch_r;
-            SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[n_oz], ctx->d_batch_c, d_psi_dst));
+            SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[n_oz], ctx->d_batch_c, d_psi_dst), rc, cleanup_oz_fwd);
 
             double c_sub_rad = (zero_bulk_offset && !use_tet_oz) ? c_bulk : 0.0;
             k_oz_scale_and_dot_voz<<<nb_v, 256>>>(
@@ -2054,7 +2152,7 @@ SNF_EXPORT int snf_cuda_oz_pauli_forward(
                 );
                 double *d_tet9_dst = need_grad ? (tape->d_tet9_s + (size_t)s * 9 * nvox) : ctx->d_batch_r;
                 double *d_cache4_dst = need_grad ? (tape->d_tet_cache4_s + (size_t)s * 4 * nvox) : NULL;
-                SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[9], ctx->d_batch_c, d_tet9_dst));
+                SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[9], ctx->d_batch_c, d_tet9_dst), rc, cleanup_oz_fwd);
                 k_oz_tet_fwd_elem<<<nb_v, 256>>>(
                     d_tet9_dst, nvox, inv_nvox, w_frust, w_tcoop, w_nc,
                     zero_bulk_offset ? c_bulk : 0.0, ctx->d_scratch_r2, d_cache4_dst
@@ -2074,30 +2172,29 @@ SNF_EXPORT int snf_cuda_oz_pauli_forward(
                 d_Utot_dst, d_gms_dst, d_g_cur_bar
             );
             if (need_grad) {
-                SNF_CUDA_CHECK(cudaMemcpy(d_g_cur_m, d_gms_dst, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToDevice));
+                SNF_CUDA_GOTO(cudaMemcpy(d_g_cur_m, d_gms_dst, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToDevice), rc, cleanup_oz_fwd);
             }
         }
 
-        if (d_F_hbs) cudaFree(d_F_hbs);
-        cudaFree(d_F_xi);
-        cudaFree(d_dU_cum);
-        cudaFree(d_dU_step_asu);
+        if (d_F_hbs) { cudaFree(d_F_hbs); d_F_hbs = NULL; }
+        cudaFree(d_F_xi); d_F_xi = NULL;
+        cudaFree(d_dU_cum); d_dU_cum = NULL;
+        cudaFree(d_dU_step_asu); d_dU_step_asu = NULL;
     }
 
     if (need_grad && use_cond_oz) {
-        SNF_CUDA_CHECK(cudaMalloc(&tape->d_g_raw_bar, (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMemcpy(tape->d_g_raw_bar, d_g_cur_bar, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToDevice));
+        SNF_CUDA_GOTO(cudaMalloc(&tape->d_g_raw_bar, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+        SNF_CUDA_GOTO(cudaMemcpy(tape->d_g_raw_bar, d_g_cur_bar, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToDevice), rc, cleanup_oz_fwd);
     }
 
     if (use_pauli_cap) {
-        double *d_ncav_asu = NULL, *d_inv_D = NULL;
-        SNF_CUDA_CHECK(cudaMalloc(&d_ncav_asu, (size_t)n_asu * sizeof(double)));
-        if (need_grad) SNF_CUDA_CHECK(cudaMalloc(&d_inv_D, (size_t)n_asu * sizeof(double)));
+        SNF_CUDA_GOTO(cudaMalloc(&d_ncav_asu, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
+        if (need_grad) SNF_CUDA_GOTO(cudaMalloc(&d_inv_D, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
 
         k_pauli_cav_in_full<<<nb_v, 256>>>(d_g_cur_bar, d_f_eff, use_cond_oz, ctx->d_full_to_asu, vox_mol, ctx->d_scratch_r1, nvox);
-        SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1));
+        SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1), rc, cleanup_oz_fwd);
         k_cplx_mul<<<nb_c, 256>>>(ctx->d_kcav, ctx->d_scratch_c1, 0, ctx->d_scratch_c2, ncplx);
-        SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2));
+        SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2), rc, cleanup_oz_fwd);
         k_full_to_asu_mean<<<nb_p, 256>>>(
             ctx->d_scratch_r2, ctx->d_orbit_offsets, ctx->d_orbit_order, ctx->d_orbit_mult,
             inv_nvox, d_ncav_asu, n_asu
@@ -2106,41 +2203,57 @@ SNF_EXPORT int snf_cuda_oz_pauli_forward(
         if (need_grad) {
             tape->d_g_raw_m = d_g_cur_m;
             d_g_cur_m = NULL;
-            SNF_CUDA_CHECK(cudaMalloc(&d_g_cur_m, (size_t)M * (size_t)n_asu * sizeof(double)));
+            SNF_CUDA_GOTO(cudaMalloc(&d_g_cur_m, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_fwd);
             tape->d_n_cav_asu = d_ncav_asu;
+            d_ncav_asu = NULL;
             tape->d_inv_D = d_inv_D;
+            d_inv_D = NULL;
         }
 
         double c_cap_0 = snf_d_softplus(ctx->n_cav_bulk - SNF_N_CAV_MAX, SNF_BETA_CAV);
         k_pauli_apply_cap<<<nb_p, 256>>>(
-            need_grad ? tape->d_g_raw_m : d_g_cur_m, d_g_cur_bar, d_ncav_asu,
-            M, n_asu, c_cap_0, d_inv_D, d_g_cur_m, d_g_cur_bar
+            need_grad ? tape->d_g_raw_m : d_g_cur_m, d_g_cur_bar,
+            need_grad ? tape->d_n_cav_asu : d_ncav_asu,
+            M, n_asu, c_cap_0, need_grad ? tape->d_inv_D : NULL, d_g_cur_m, d_g_cur_bar
         );
-        if (!need_grad) cudaFree(d_ncav_asu);
+        if (d_ncav_asu) { cudaFree(d_ncav_asu); d_ncav_asu = NULL; }
     }
 
-    SNF_CUDA_CHECK(cudaMemcpy(h_gO_m, d_g_cur_m, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-    SNF_CUDA_CHECK(cudaMemcpy(h_gO_bar, d_g_cur_bar, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
+    SNF_CUDA_GOTO(cudaMemcpy(h_gO_m, d_g_cur_m, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_oz_fwd);
+    SNF_CUDA_GOTO(cudaMemcpy(h_gO_bar, d_g_cur_bar, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_oz_fwd);
 
-    cudaFree(d_g_cur_m);
-    cudaFree(d_g_cur_bar);
+    cudaFree(d_g_cur_m); d_g_cur_m = NULL;
+    cudaFree(d_g_cur_bar); d_g_cur_bar = NULL;
 
     if (need_grad) {
-        tape->d_U_sol = d_U_sol;
-        tape->d_mw = d_mw;
-        tape->d_g0_m = d_g0_m;
-        tape->d_s_open = d_s_open;
-        tape->d_f_eff = d_f_eff;
+        tape->d_U_sol = d_U_sol; d_U_sol = NULL;
+        tape->d_mw = d_mw; d_mw = NULL;
+        tape->d_g0_m = d_g0_m; d_g0_m = NULL;
+        tape->d_s_open = d_s_open; d_s_open = NULL;
+        tape->d_f_eff = d_f_eff; d_f_eff = NULL;
         *out_tape_ptr = tape;
-    } else {
-        cudaFree(d_U_sol);
-        cudaFree(d_mw);
-        cudaFree(d_g0_m);
-        if (d_s_open) cudaFree(d_s_open);
-        if (d_f_eff) cudaFree(d_f_eff);
-        if (out_tape_ptr) *out_tape_ptr = NULL;
+        tape = NULL;
+    } else if (out_tape_ptr) {
+        *out_tape_ptr = NULL;
     }
-    return (int)cudaGetLastError();
+    rc = (int)cudaGetLastError();
+
+cleanup_oz_fwd:
+    if (d_U_sol) cudaFree(d_U_sol);
+    if (d_mw) cudaFree(d_mw);
+    if (d_g0_m) cudaFree(d_g0_m);
+    if (d_g_cur_m) cudaFree(d_g_cur_m);
+    if (d_g_cur_bar) cudaFree(d_g_cur_bar);
+    if (d_s_open) cudaFree(d_s_open);
+    if (d_f_eff) cudaFree(d_f_eff);
+    if (d_F_hbs) cudaFree(d_F_hbs);
+    if (d_F_xi) cudaFree(d_F_xi);
+    if (d_dU_cum) cudaFree(d_dU_cum);
+    if (d_dU_step_asu) cudaFree(d_dU_step_asu);
+    if (d_ncav_asu) cudaFree(d_ncav_asu);
+    if (d_inv_D) cudaFree(d_inv_D);
+    if (tape) snf_cuda_oz_tape_destroy(tape);
+    return rc;
 }
 
 /* =========================================================================
@@ -2357,32 +2470,33 @@ SNF_EXPORT int snf_cuda_oz_pauli_backward(
     int nb_v = (int)((nvox + 255) / 256);
     int nb_c = (int)((ncplx + 255) / 256);
 
+    int rc = 0;
     double *d_dL_dg_cur = NULL, *d_dL_dUsol = NULL, *d_dL_df_eff = NULL;
-    double *d_dz_buf = NULL, *d_tmp_asu = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_dL_dg_cur, (size_t)M * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_dL_dUsol, (size_t)M * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_tmp_asu, (size_t)n_asu * sizeof(double)));
-    if (t->use_langmuir) SNF_CUDA_CHECK(cudaMalloc(&d_dz_buf, (size_t)n_asu * sizeof(double)));
+    double *d_dz_buf = NULL, *d_tmp_asu = NULL, *d_dL_dgraw_m = NULL;
+    double *d_cum_next = NULL, *d_cum_prev = NULL, *d_step_asu = NULL, *d_G3 = NULL;
+    SNF_CUDA_GOTO(cudaMalloc(&d_dL_dg_cur, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_dL_dUsol, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_tmp_asu, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
+    if (t->use_langmuir) SNF_CUDA_GOTO(cudaMalloc(&d_dz_buf, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
     if (t->use_cond_oz) {
-        SNF_CUDA_CHECK(cudaMalloc(&d_dL_df_eff, (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMemset(d_dL_df_eff, 0, (size_t)n_asu * sizeof(double)));
+        SNF_CUDA_GOTO(cudaMalloc(&d_dL_df_eff, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
+        SNF_CUDA_GOTO(cudaMemset(d_dL_df_eff, 0, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
     }
 
-    SNF_CUDA_CHECK(cudaMemcpy(d_dL_dg_cur, h_dL_dgO_m, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice));
-    SNF_CUDA_CHECK(cudaMemset(d_dL_dUsol, 0, (size_t)M * (size_t)n_asu * sizeof(double)));
+    SNF_CUDA_GOTO(cudaMemcpy(d_dL_dg_cur, h_dL_dgO_m, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_oz_bwd);
+    SNF_CUDA_GOTO(cudaMemset(d_dL_dUsol, 0, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
 
     if (t->use_pauli_cap && t->d_g_raw_m) {
-        double *d_dL_dgraw_m = NULL;
-        SNF_CUDA_CHECK(cudaMalloc(&d_dL_dgraw_m, (size_t)M * (size_t)n_asu * sizeof(double)));
+        SNF_CUDA_GOTO(cudaMalloc(&d_dL_dgraw_m, (size_t)M * (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
         k_pauli_bwd_prep<<<nb_p, 256>>>(
             d_dL_dg_cur, t->d_g_raw_m, t->d_n_cav_asu, t->d_inv_D, M, n_asu, d_dL_dgraw_m, d_tmp_asu
         );
         k_asu_div_mult_to_full<<<nb_v, 256>>>(
             d_tmp_asu, ctx->d_orbit_mult, ctx->d_full_to_asu, 1.0, ctx->d_scratch_r1, nvox
         );
-        SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1));
+        SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1), rc, cleanup_oz_bwd);
         k_cplx_mul<<<nb_c, 256>>>(ctx->d_kcav, ctx->d_scratch_c1, 1, ctx->d_scratch_c2, ncplx);
-        SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2));
+        SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2), rc, cleanup_oz_bwd);
         k_full_to_asu_grad<<<nb_p, 256>>>(
             ctx->d_scratch_r2, ctx->d_orbit_offsets, ctx->d_orbit_order,
             t->vox_mol * inv_nvox, d_tmp_asu, n_asu
@@ -2391,147 +2505,155 @@ SNF_EXPORT int snf_cuda_oz_pauli_backward(
             d_dL_dgraw_m, d_tmp_asu, t->d_mw, t->d_f_eff, t->d_g_raw_bar,
             t->use_cond_oz, M, n_asu, d_dL_dg_cur, d_dL_df_eff
         );
-        cudaFree(d_dL_dgraw_m);
+        cudaFree(d_dL_dgraw_m); d_dL_dgraw_m = NULL;
     }
 
-    double grad_logit_alpha = 0.0;
-    double grad_voz[5] = {0, 0, 0, 0, 0};
-    double grad_wtet[4] = {0, 0, 0, 0};
+    {
+        double grad_logit_alpha = 0.0;
+        double grad_voz[5] = {0, 0, 0, 0, 0};
+        double grad_wtet[4] = {0, 0, 0, 0};
 
-    if (t->use_oz) {
-        int K = t->k_steps;
-        double eta = (K == 1) ? 1.0 : SNF_OZ_DAMP;
-        double xi_bulk = log(2.0) / 4.0;
-        double dsig_bsol = t->use_tet_oz ? snf_d_sigmoid(t->w_tet[3]) : 0.0;
+        if (t->use_oz) {
+            int K = t->k_steps;
+            double eta = (K == 1) ? 1.0 : SNF_OZ_DAMP;
+            double xi_bulk = log(2.0) / 4.0;
+            double dsig_bsol = t->use_tet_oz ? snf_d_sigmoid(t->w_tet[3]) : 0.0;
 
-        double *d_cum_next = NULL, *d_cum_prev = NULL, *d_step_asu = NULL, *d_G3 = NULL;
-        SNF_CUDA_CHECK(cudaMalloc(&d_cum_next, (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_cum_prev, (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_step_asu, (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_G3, (size_t)nvox * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMemset(d_cum_next, 0, (size_t)n_asu * sizeof(double)));
+            SNF_CUDA_GOTO(cudaMalloc(&d_cum_next, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
+            SNF_CUDA_GOTO(cudaMalloc(&d_cum_prev, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
+            SNF_CUDA_GOTO(cudaMalloc(&d_step_asu, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
+            SNF_CUDA_GOTO(cudaMalloc(&d_G3, (size_t)nvox * sizeof(double)), rc, cleanup_oz_bwd);
+            SNF_CUDA_GOTO(cudaMemset(d_cum_next, 0, (size_t)n_asu * sizeof(double)), rc, cleanup_oz_bwd);
 
-        for (int s = K - 1; s >= 0; --s) {
-            const double *d_gin_s = t->d_g_in_bar_s + (size_t)s * n_asu;
-            const double *d_psi_s = t->d_psi_xi_s + (size_t)s * t->n_oz * nvox;
-            const double *d_Utot_s = t->d_U_tot_s + (size_t)s * M * n_asu;
-            const double *d_gms_s = t->d_g_m_s + (size_t)s * M * n_asu;
+            for (int s = K - 1; s >= 0; --s) {
+                const double *d_gin_s = t->d_g_in_bar_s + (size_t)s * n_asu;
+                const double *d_psi_s = t->d_psi_xi_s + (size_t)s * t->n_oz * nvox;
+                const double *d_Utot_s = t->d_U_tot_s + (size_t)s * M * n_asu;
+                const double *d_gms_s = t->d_g_m_s + (size_t)s * M * n_asu;
 
-            k_oz_bwd_act_and_cum<<<nb_p, 256>>>(
-                d_dL_dg_cur, d_gms_s, d_Utot_s, d_cum_next,
-                M, n_asu, t->use_langmuir, t->alpha, eta,
-                d_dL_dUsol, d_dz_buf, d_step_asu, d_cum_prev
-            );
-            if (t->use_langmuir) {
-                double z_step = 0.0;
-                device_reduce_sum(ctx, d_dz_buf, n_asu, &z_step);
-                grad_logit_alpha += z_step;
-            }
-
-            k_asu_div_mult_to_full<<<nb_v, 256>>>(
-                d_step_asu, ctx->d_orbit_mult, ctx->d_full_to_asu, 1.0, d_G3, nvox
-            );
-
-            double sum_G3 = 0.0;
-            if (t->zero_bulk_offset) {
-                device_reduce_sum(ctx, d_G3, nvox, &sum_G3);
-            }
-
-            for (int q = 0; q < t->n_oz; ++q) {
-                double dot_q = 0.0;
-                device_reduce_dot(ctx, d_G3, d_psi_s + (size_t)q * nvox, nvox, &dot_q);
-                grad_voz[q] += dot_q;
-                if (t->zero_bulk_offset) {
-                    grad_voz[q] -= sum_G3 * xi_bulk * ctx->oz_dc[q];
-                }
-            }
-
-            SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], d_G3, ctx->d_scratch_c1));
-            k_oz_mul_what_cplx<<<nb_c, 256>>>(
-                ctx->d_scratch_c1, ctx->d_oz_kernels, t->n_oz,
-                t->v_oz[0], t->v_oz[1], t->v_oz[2], t->v_oz[3], t->v_oz[4],
-                ncplx, ctx->d_scratch_c2
-            );
-            SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r1));
-            k_scale_inplace<<<nb_v, 256>>>(ctx->d_scratch_r1, inv_nvox, nvox);
-
-            if (t->use_tet_oz) {
-                const double *d_tet9 = t->d_tet9_s + (size_t)s * 9 * nvox;
-                const double *d_c4 = t->d_tet_cache4_s + (size_t)s * 4 * nvox;
-                double d_af = 0.0, d_tc = 0.0, d_sn = 0.0;
-                device_reduce_dot(ctx, d_G3, d_c4 + 0 * nvox, nvox, &d_af);
-                device_reduce_dot(ctx, d_G3, d_c4 + 3 * nvox, nvox, &d_tc);
-                device_reduce_dot(ctx, d_G3, d_c4 + 1 * nvox, nvox, &d_sn);
-                grad_wtet[0] += d_af - (t->zero_bulk_offset ? sum_G3 * ctx->A_frust_0 : 0.0);
-                grad_wtet[1] += d_tc - (t->zero_bulk_offset ? sum_G3 * ctx->T_coop_0 : 0.0);
-                grad_wtet[2] += d_sn - (t->zero_bulk_offset ? sum_G3 * ctx->sat_nc_0 : 0.0);
-
-                k_oz_tet_bwd_prep<<<nb_v, 256>>>(
-                    d_G3, d_tet9, d_c4, nvox, t->w_tet[0], t->w_tet[1], t->w_tet[2], ctx->d_batch_r
+                k_oz_bwd_act_and_cum<<<nb_p, 256>>>(
+                    d_dL_dg_cur, d_gms_s, d_Utot_s, d_cum_next,
+                    M, n_asu, t->use_langmuir, t->alpha, eta,
+                    d_dL_dUsol, d_dz_buf, d_step_asu, d_cum_prev
                 );
-                SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[9], ctx->d_batch_r, ctx->d_batch_c));
-                k_oz_tet_bwd_sum_cplx<<<nb_c, 256>>>(ctx->d_tet9_k, ctx->d_batch_c, ncplx, ctx->d_scratch_c2);
-                SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2));
-                k_scale_inplace<<<nb_v, 256>>>(ctx->d_scratch_r2, inv_nvox, nvox);
-
-                k_add_scaled_inplace<<<nb_v, 256>>>(ctx->d_scratch_r1, ctx->d_scratch_r2, 1.0, t->vox_mol, nvox);
-                if (t->d_rho_sol_3d) {
-                    double dot_sol = 0.0;
-                    device_reduce_dot(ctx, ctx->d_scratch_r2, t->d_rho_sol_3d, nvox, &dot_sol);
-                    grad_wtet[3] += dsig_bsol * dot_sol;
+                if (t->use_langmuir) {
+                    double z_step = 0.0;
+                    device_reduce_sum(ctx, d_dz_buf, n_asu, &z_step);
+                    grad_logit_alpha += z_step;
                 }
+
+                k_asu_div_mult_to_full<<<nb_v, 256>>>(
+                    d_step_asu, ctx->d_orbit_mult, ctx->d_full_to_asu, 1.0, d_G3, nvox
+                );
+
+                double sum_G3 = 0.0;
+                if (t->zero_bulk_offset) {
+                    device_reduce_sum(ctx, d_G3, nvox, &sum_G3);
+                }
+
+                for (int q = 0; q < t->n_oz; ++q) {
+                    double dot_q = 0.0;
+                    device_reduce_dot(ctx, d_G3, d_psi_s + (size_t)q * nvox, nvox, &dot_q);
+                    grad_voz[q] += dot_q;
+                    if (t->zero_bulk_offset) {
+                        grad_voz[q] -= sum_G3 * xi_bulk * ctx->oz_dc[q];
+                    }
+                }
+
+                SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], d_G3, ctx->d_scratch_c1), rc, cleanup_oz_bwd);
+                k_oz_mul_what_cplx<<<nb_c, 256>>>(
+                    ctx->d_scratch_c1, ctx->d_oz_kernels, t->n_oz,
+                    t->v_oz[0], t->v_oz[1], t->v_oz[2], t->v_oz[3], t->v_oz[4],
+                    ncplx, ctx->d_scratch_c2
+                );
+                SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r1), rc, cleanup_oz_bwd);
+                k_scale_inplace<<<nb_v, 256>>>(ctx->d_scratch_r1, inv_nvox, nvox);
+
+                if (t->use_tet_oz) {
+                    const double *d_tet9 = t->d_tet9_s + (size_t)s * 9 * nvox;
+                    const double *d_c4 = t->d_tet_cache4_s + (size_t)s * 4 * nvox;
+                    double d_af = 0.0, d_tc = 0.0, d_sn = 0.0;
+                    device_reduce_dot(ctx, d_G3, d_c4 + 0 * nvox, nvox, &d_af);
+                    device_reduce_dot(ctx, d_G3, d_c4 + 3 * nvox, nvox, &d_tc);
+                    device_reduce_dot(ctx, d_G3, d_c4 + 1 * nvox, nvox, &d_sn);
+                    grad_wtet[0] += d_af - (t->zero_bulk_offset ? sum_G3 * ctx->A_frust_0 : 0.0);
+                    grad_wtet[1] += d_tc - (t->zero_bulk_offset ? sum_G3 * ctx->T_coop_0 : 0.0);
+                    grad_wtet[2] += d_sn - (t->zero_bulk_offset ? sum_G3 * ctx->sat_nc_0 : 0.0);
+
+                    k_oz_tet_bwd_prep<<<nb_v, 256>>>(
+                        d_G3, d_tet9, d_c4, nvox, t->w_tet[0], t->w_tet[1], t->w_tet[2], ctx->d_batch_r
+                    );
+                    SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[9], ctx->d_batch_r, ctx->d_batch_c), rc, cleanup_oz_bwd);
+                    k_oz_tet_bwd_sum_cplx<<<nb_c, 256>>>(ctx->d_tet9_k, ctx->d_batch_c, ncplx, ctx->d_scratch_c2);
+                    SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c2, ctx->d_scratch_r2), rc, cleanup_oz_bwd);
+                    k_scale_inplace<<<nb_v, 256>>>(ctx->d_scratch_r2, inv_nvox, nvox);
+
+                    k_add_scaled_inplace<<<nb_v, 256>>>(ctx->d_scratch_r1, ctx->d_scratch_r2, 1.0, t->vox_mol, nvox);
+                    if (t->d_rho_sol_3d) {
+                        double dot_sol = 0.0;
+                        device_reduce_dot(ctx, ctx->d_scratch_r2, t->d_rho_sol_3d, nvox, &dot_sol);
+                        grad_wtet[3] += dsig_bsol * dot_sol;
+                    }
+                }
+
+                k_full_to_asu_grad<<<nb_p, 256>>>(
+                    ctx->d_scratch_r1, ctx->d_orbit_offsets, ctx->d_orbit_order, 1.0, d_tmp_asu, n_asu
+                );
+                k_oz_bwd_xi_to_gcur<<<nb_p, 256>>>(
+                    d_tmp_asu, d_gin_s, t->d_f_eff, t->d_mw, t->use_cond_oz, M, n_asu,
+                    d_dL_dg_cur, d_dL_df_eff
+                );
+                double *sw = d_cum_next; d_cum_next = d_cum_prev; d_cum_prev = sw;
             }
 
-            k_full_to_asu_grad<<<nb_p, 256>>>(
-                ctx->d_scratch_r1, ctx->d_orbit_offsets, ctx->d_orbit_order, 1.0, d_tmp_asu, n_asu
-            );
-            k_oz_bwd_xi_to_gcur<<<nb_p, 256>>>(
-                d_tmp_asu, d_gin_s, t->d_f_eff, t->d_mw, t->use_cond_oz, M, n_asu,
-                d_dL_dg_cur, d_dL_df_eff
-            );
-            double *sw = d_cum_next; d_cum_next = d_cum_prev; d_cum_prev = sw;
+            cudaFree(d_cum_next); d_cum_next = NULL;
+            cudaFree(d_cum_prev); d_cum_prev = NULL;
+            cudaFree(d_step_asu); d_step_asu = NULL;
+            cudaFree(d_G3); d_G3 = NULL;
         }
 
-        cudaFree(d_cum_next);
-        cudaFree(d_cum_prev);
-        cudaFree(d_step_asu);
-        cudaFree(d_G3);
-    }
-
-    k_oz_bwd_act_and_cum<<<nb_p, 256>>>(
-        d_dL_dg_cur, t->d_g0_m, t->d_U_sol, NULL,
-        M, n_asu, t->use_langmuir, t->alpha, 0.0,
-        d_dL_dUsol, d_dz_buf, NULL, NULL
-    );
-    if (t->use_langmuir) {
-        double z0_step = 0.0;
-        device_reduce_sum(ctx, d_dz_buf, n_asu, &z0_step);
-        grad_logit_alpha += z0_step;
-    }
-
-    if (t->use_cond_oz) {
-        double sig_ref = 1.0 / (1.0 + exp(-SNF_COND_C0 / SNF_COND_W0));
-        double gamma_f = 0.85 / (sig_ref * SNF_COND_W0);
-        k_oz_bwd_cond_usol<<<nb_p, 256>>>(
-            t->d_U_sol, t->d_s_open, d_dL_df_eff, t->d_mw, M, n_asu, gamma_f, d_dL_dUsol
+        k_oz_bwd_act_and_cum<<<nb_p, 256>>>(
+            d_dL_dg_cur, t->d_g0_m, t->d_U_sol, NULL,
+            M, n_asu, t->use_langmuir, t->alpha, 0.0,
+            d_dL_dUsol, d_dz_buf, NULL, NULL
         );
-    }
+        if (t->use_langmuir) {
+            double z0_step = 0.0;
+            device_reduce_sum(ctx, d_dz_buf, n_asu, &z0_step);
+            grad_logit_alpha += z0_step;
+        }
 
-    SNF_CUDA_CHECK(cudaMemcpy(h_dL_dUsol, d_dL_dUsol, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-    if (out_grad_logit_alpha) *out_grad_logit_alpha = grad_logit_alpha;
-    if (h_grad_voz && t->use_oz) {
-        for (int q = 0; q < t->n_oz; ++q) h_grad_voz[q] = grad_voz[q];
-    }
-    if (h_grad_wtet && t->use_tet_oz) {
-        for (int q = 0; q < 4; ++q) h_grad_wtet[q] = grad_wtet[q];
-    }
+        if (t->use_cond_oz) {
+            double sig_ref = 1.0 / (1.0 + exp(-SNF_COND_C0 / SNF_COND_W0));
+            double gamma_f = 0.85 / (sig_ref * SNF_COND_W0);
+            k_oz_bwd_cond_usol<<<nb_p, 256>>>(
+                t->d_U_sol, t->d_s_open, d_dL_df_eff, t->d_mw, M, n_asu, gamma_f, d_dL_dUsol
+            );
+        }
 
-    cudaFree(d_dL_dg_cur);
-    cudaFree(d_dL_dUsol);
-    cudaFree(d_tmp_asu);
+        SNF_CUDA_GOTO(cudaMemcpy(h_dL_dUsol, d_dL_dUsol, (size_t)M * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_oz_bwd);
+        if (out_grad_logit_alpha) *out_grad_logit_alpha = grad_logit_alpha;
+        if (h_grad_voz && t->use_oz) {
+            for (int q = 0; q < t->n_oz; ++q) h_grad_voz[q] = grad_voz[q];
+        }
+        if (h_grad_wtet && t->use_tet_oz) {
+            for (int q = 0; q < 4; ++q) h_grad_wtet[q] = grad_wtet[q];
+        }
+    }
+    rc = (int)cudaGetLastError();
+
+cleanup_oz_bwd:
+    if (d_cum_next) cudaFree(d_cum_next);
+    if (d_cum_prev) cudaFree(d_cum_prev);
+    if (d_step_asu) cudaFree(d_step_asu);
+    if (d_G3) cudaFree(d_G3);
+    if (d_dL_dgraw_m) cudaFree(d_dL_dgraw_m);
+    if (d_dL_dg_cur) cudaFree(d_dL_dg_cur);
+    if (d_dL_dUsol) cudaFree(d_dL_dUsol);
+    if (d_tmp_asu) cudaFree(d_tmp_asu);
     if (d_dz_buf) cudaFree(d_dz_buf);
     if (d_dL_df_eff) cudaFree(d_dL_df_eff);
-    return (int)cudaGetLastError();
+    return rc;
 }
 
 /* =========================================================================
@@ -2700,104 +2822,113 @@ SNF_EXPORT int snf_cuda_multib_forward(
     int64_t ncplx = ctx->ncplx;
     int use_h = (h_gH_eff != NULL) ? 1 : 0;
 
+    int rc = 0;
     double *d_gO = NULL, *d_gH = NULL, *d_mw = NULL, *d_zraw = NULL;
     double *d_uO_asu = NULL, *d_uH_asu = NULL, *d_Beff = NULL, *d_ghat = NULL;
     double *d_z_saved = NULL, *d_dz_draw = NULL;
-    int32_t *d_act_bits = NULL;
+    int32_t *d_act_bits = NULL, *d_act_ks = NULL;
 
-    SNF_CUDA_CHECK(cudaMalloc(&d_gO, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
-    if (use_h) SNF_CUDA_CHECK(cudaMalloc(&d_gH, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_mw, (size_t)M_eff * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_zraw, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_uO_asu, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)));
-    if (use_h) SNF_CUDA_CHECK(cudaMalloc(&d_uH_asu, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_Beff, (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_ghat, (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_act_bits, sizeof(int32_t)));
-    SNF_CUDA_CHECK(cudaMemset(d_act_bits, 0, sizeof(int32_t)));
+    SNF_CUDA_GOTO(cudaMalloc(&d_gO, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+    if (use_h) SNF_CUDA_GOTO(cudaMalloc(&d_gH, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_mw, (size_t)M_eff * sizeof(double)), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_zraw, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_uO_asu, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+    if (use_h) SNF_CUDA_GOTO(cudaMalloc(&d_uH_asu, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_Beff, (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_ghat, (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_act_bits, sizeof(int32_t)), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMemset(d_act_bits, 0, sizeof(int32_t)), rc, cleanup_mb_fwd);
 
     if (compute_grad) {
-        SNF_CUDA_CHECK(cudaMalloc(&d_z_saved, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_dz_draw, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
+        SNF_CUDA_GOTO(cudaMalloc(&d_z_saved, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
+        SNF_CUDA_GOTO(cudaMalloc(&d_dz_draw, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_fwd);
     }
 
-    SNF_CUDA_CHECK(cudaMemcpy(d_gO, h_gO_eff, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice));
-    if (use_h) SNF_CUDA_CHECK(cudaMemcpy(d_gH, h_gH_eff, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice));
-    SNF_CUDA_CHECK(cudaMemcpy(d_mw, h_mw_eff, (size_t)M_eff * sizeof(double), cudaMemcpyHostToDevice));
-    SNF_CUDA_CHECK(cudaMemcpy(d_zraw, h_z_eff_raw, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice));
+    SNF_CUDA_GOTO(cudaMemcpy(d_gO, h_gO_eff, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_mb_fwd);
+    if (use_h) SNF_CUDA_GOTO(cudaMemcpy(d_gH, h_gH_eff, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMemcpy(d_mw, h_mw_eff, (size_t)M_eff * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_mb_fwd);
+    SNF_CUDA_GOTO(cudaMemcpy(d_zraw, h_z_eff_raw, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_mb_fwd);
 
-    int nb_p = (int)((n_asu + 255) / 256);
-    int nb_v = (int)((nvox + 255) / 256);
-    int nb_c = (int)((ncplx + 255) / 256);
+    {
+        int nb_p = (int)((n_asu + 255) / 256);
+        int nb_v = (int)((nvox + 255) / 256);
+        int nb_c = (int)((ncplx + 255) / 256);
 
-    k_multib_scatter_fwd<<<nb_p, 256>>>(
-        d_gO, d_gH, d_mw, d_zraw, M_eff, use_h, n_asu,
-        z0_basis, dz_basis, z_clip_lo, z_clip_hi, beta_clip,
-        d_uO_asu, d_uH_asu, d_Beff, d_z_saved, d_dz_draw, d_act_bits
-    );
+        k_multib_scatter_fwd<<<nb_p, 256>>>(
+            d_gO, d_gH, d_mw, d_zraw, M_eff, use_h, n_asu,
+            z0_basis, dz_basis, z_clip_lo, z_clip_hi, beta_clip,
+            d_uO_asu, d_uH_asu, d_Beff, d_z_saved, d_dz_draw, d_act_bits
+        );
 
-    int32_t h_bits = 0;
-    SNF_CUDA_CHECK(cudaMemcpy(&h_bits, d_act_bits, sizeof(int32_t), cudaMemcpyDeviceToHost));
-    cudaFree(d_act_bits);
+        int32_t h_bits = 0;
+        SNF_CUDA_GOTO(cudaMemcpy(&h_bits, d_act_bits, sizeof(int32_t), cudaMemcpyDeviceToHost), rc, cleanup_mb_fwd);
+        cudaFree(d_act_bits); d_act_bits = NULL;
 
-    int32_t h_act_ks[SNF_N_BLEVELS];
-    int n_act = 0;
-    for (int k = 0; k < SNF_N_BLEVELS; ++k) {
-        if (h_bits & (1 << k)) h_act_ks[n_act++] = k;
+        int32_t h_act_ks[SNF_N_BLEVELS];
+        int n_act = 0;
+        for (int k = 0; k < SNF_N_BLEVELS; ++k) {
+            if (h_bits & (1 << k)) h_act_ks[n_act++] = k;
+        }
+        if (n_act == 0) { h_act_ks[0] = 3; n_act = 1; }
+
+        int total_b = use_h ? (2 * n_act) : n_act;
+        int rc_bp = ensure_batch_plans_and_scratch(ctx, total_b);
+        if (rc_bp != 0) { rc = rc_bp; goto cleanup_mb_fwd; }
+
+        SNF_CUDA_GOTO(cudaMalloc(&d_act_ks, SNF_N_BLEVELS * sizeof(int32_t)), rc, cleanup_mb_fwd);
+        SNF_CUDA_GOTO(cudaMemcpy(d_act_ks, h_act_ks, (size_t)n_act * sizeof(int32_t), cudaMemcpyHostToDevice), rc, cleanup_mb_fwd);
+
+        k_multib_pack_batch_3d<<<nb_v, 256>>>(
+            d_uO_asu, d_uH_asu, d_act_ks, n_act, use_h, ctx->d_full_to_asu, ctx->n_bulk, n_asu, nvox, ctx->d_batch_r
+        );
+        SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[total_b], ctx->d_batch_r, ctx->d_batch_c), rc, cleanup_mb_fwd);
+        k_multib_accum_felec<<<nb_c, 256>>>(
+            ctx->d_batch_c, d_act_ks, n_act, use_h,
+            ctx->d_B_levels, ctx->d_stol2, ctx->d_f_water_0, ctx->d_f_H_0,
+            ncplx, ctx->d_scratch_c1
+        );
+        SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c1, ctx->d_scratch_r1), rc, cleanup_mb_fwd);
+
+        double g_scale = (scale_k / rho_bulk) / (double)nvox;
+        k_gather_asu_reps<<<nb_p, 256>>>(ctx->d_scratch_r1, ctx->d_asu_reps, ctx->d_orbit_mult, 0, g_scale, d_ghat, n_asu);
+
+        SNF_CUDA_GOTO(cudaMemcpy(h_ghat, d_ghat, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_mb_fwd);
+        SNF_CUDA_GOTO(cudaMemcpy(h_Beff_asu, d_Beff, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_mb_fwd);
+
+        if (compute_grad) {
+            SnfCudaMultiBTape *tape = (SnfCudaMultiBTape *)calloc(1, sizeof(SnfCudaMultiBTape));
+            if (!tape) { rc = -1; goto cleanup_mb_fwd; }
+            tape->M_eff = M_eff; tape->use_hpol = use_h; tape->n_asu = n_asu;
+            tape->z0_basis = z0_basis; tape->dz_basis = dz_basis;
+            tape->n_act = n_act;
+            for (int j = 0; j < n_act; ++j) tape->active_ks[j] = h_act_ks[j];
+            tape->d_gO_eff = d_gO; d_gO = NULL;
+            tape->d_gH_eff = d_gH; d_gH = NULL;
+            tape->d_mw_eff = d_mw; d_mw = NULL;
+            tape->d_z_saved = d_z_saved; d_z_saved = NULL;
+            tape->d_dz_draw = d_dz_draw; d_dz_draw = NULL;
+            tape->d_ghat = d_ghat; d_ghat = NULL;
+            *out_tape_ptr = tape;
+        } else if (out_tape_ptr) {
+            *out_tape_ptr = NULL;
+        }
     }
-    if (n_act == 0) { h_act_ks[0] = 3; n_act = 1; }
+    rc = (int)cudaGetLastError();
 
-    int total_b = use_h ? (2 * n_act) : n_act;
-    SNF_CUDA_CHECK((cudaError_t)ensure_batch_plans_and_scratch(ctx, total_b));
-
-    int32_t *d_act_ks = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_act_ks, SNF_N_BLEVELS * sizeof(int32_t)));
-    SNF_CUDA_CHECK(cudaMemcpy(d_act_ks, h_act_ks, (size_t)n_act * sizeof(int32_t), cudaMemcpyHostToDevice));
-
-    k_multib_pack_batch_3d<<<nb_v, 256>>>(
-        d_uO_asu, d_uH_asu, d_act_ks, n_act, use_h, ctx->d_full_to_asu, ctx->n_bulk, n_asu, nvox, ctx->d_batch_r
-    );
-    SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[total_b], ctx->d_batch_r, ctx->d_batch_c));
-    k_multib_accum_felec<<<nb_c, 256>>>(
-        ctx->d_batch_c, d_act_ks, n_act, use_h,
-        ctx->d_B_levels, ctx->d_stol2, ctx->d_f_water_0, ctx->d_f_H_0,
-        ncplx, ctx->d_scratch_c1
-    );
-    SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[1], ctx->d_scratch_c1, ctx->d_scratch_r1));
-
-    double g_scale = (scale_k / rho_bulk) / (double)nvox;
-    k_gather_asu_reps<<<nb_p, 256>>>(ctx->d_scratch_r1, ctx->d_asu_reps, ctx->d_orbit_mult, 0, g_scale, d_ghat, n_asu);
-
-    SNF_CUDA_CHECK(cudaMemcpy(h_ghat, d_ghat, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-    SNF_CUDA_CHECK(cudaMemcpy(h_Beff_asu, d_Beff, (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-
-    cudaFree(d_zraw);
-    cudaFree(d_uO_asu);
+cleanup_mb_fwd:
+    if (d_gO) cudaFree(d_gO);
+    if (d_gH) cudaFree(d_gH);
+    if (d_mw) cudaFree(d_mw);
+    if (d_zraw) cudaFree(d_zraw);
+    if (d_uO_asu) cudaFree(d_uO_asu);
     if (d_uH_asu) cudaFree(d_uH_asu);
-    cudaFree(d_Beff);
-    cudaFree(d_act_ks);
-
-    if (compute_grad) {
-        SnfCudaMultiBTape *tape = (SnfCudaMultiBTape *)calloc(1, sizeof(SnfCudaMultiBTape));
-        tape->M_eff = M_eff; tape->use_hpol = use_h; tape->n_asu = n_asu;
-        tape->z0_basis = z0_basis; tape->dz_basis = dz_basis;
-        tape->n_act = n_act;
-        for (int j = 0; j < n_act; ++j) tape->active_ks[j] = h_act_ks[j];
-        tape->d_gO_eff = d_gO;
-        tape->d_gH_eff = d_gH;
-        tape->d_mw_eff = d_mw;
-        tape->d_z_saved = d_z_saved;
-        tape->d_dz_draw = d_dz_draw;
-        tape->d_ghat = d_ghat;
-        *out_tape_ptr = tape;
-    } else {
-        cudaFree(d_gO);
-        if (d_gH) cudaFree(d_gH);
-        cudaFree(d_mw);
-        cudaFree(d_ghat);
-        if (out_tape_ptr) *out_tape_ptr = NULL;
-    }
-    return (int)cudaGetLastError();
+    if (d_Beff) cudaFree(d_Beff);
+    if (d_ghat) cudaFree(d_ghat);
+    if (d_z_saved) cudaFree(d_z_saved);
+    if (d_dz_draw) cudaFree(d_dz_draw);
+    if (d_act_bits) cudaFree(d_act_bits);
+    if (d_act_ks) cudaFree(d_act_ks);
+    return rc;
 }
 
 __global__ static void k_multib_prep_bwd_cplx(
@@ -2915,71 +3046,77 @@ SNF_EXPORT int snf_cuda_multib_backward(
     int64_t ncplx = ctx->ncplx;
     int n_act = t->n_act;
     int total_b = use_h ? (2 * n_act) : n_act;
-    SNF_CUDA_CHECK((cudaError_t)ensure_batch_plans_and_scratch(ctx, total_b));
+    int rc_bp = ensure_batch_plans_and_scratch(ctx, total_b);
+    if (rc_bp != 0) return rc_bp;
 
+    int rc = 0;
     double *d_dghat = NULL, *d_duO = NULL, *d_duH = NULL;
     double *d_dgO = NULL, *d_dgH = NULL, *d_dz = NULL;
     int32_t *d_act_ks = NULL;
 
-    SNF_CUDA_CHECK(cudaMalloc(&d_dghat, (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_duO, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)));
-    if (use_h) SNF_CUDA_CHECK(cudaMalloc(&d_duH, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_dgO, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
-    if (use_h) SNF_CUDA_CHECK(cudaMalloc(&d_dgH, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_dz, (size_t)M_eff * (size_t)n_asu * sizeof(double)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_act_ks, SNF_N_BLEVELS * sizeof(int32_t)));
+    SNF_CUDA_GOTO(cudaMalloc(&d_dghat, (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_duO, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
+    if (use_h) SNF_CUDA_GOTO(cudaMalloc(&d_duH, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_dgO, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
+    if (use_h) SNF_CUDA_GOTO(cudaMalloc(&d_dgH, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_dz, (size_t)M_eff * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
+    SNF_CUDA_GOTO(cudaMalloc(&d_act_ks, SNF_N_BLEVELS * sizeof(int32_t)), rc, cleanup_mb_bwd);
 
-    SNF_CUDA_CHECK(cudaMemcpy(d_dghat, h_dL_dghat, (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice));
-    SNF_CUDA_CHECK(cudaMemcpy(d_act_ks, t->active_ks, (size_t)n_act * sizeof(int32_t), cudaMemcpyHostToDevice));
-    SNF_CUDA_CHECK(cudaMemset(d_duO, 0, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)));
-    if (use_h) SNF_CUDA_CHECK(cudaMemset(d_duH, 0, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)));
+    SNF_CUDA_GOTO(cudaMemcpy(d_dghat, h_dL_dghat, (size_t)n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_mb_bwd);
+    SNF_CUDA_GOTO(cudaMemcpy(d_act_ks, t->active_ks, (size_t)n_act * sizeof(int32_t), cudaMemcpyHostToDevice), rc, cleanup_mb_bwd);
+    SNF_CUDA_GOTO(cudaMemset(d_duO, 0, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
+    if (use_h) SNF_CUDA_GOTO(cudaMemset(d_duH, 0, SNF_N_BLEVELS * (size_t)n_asu * sizeof(double)), rc, cleanup_mb_bwd);
 
-    double dlogk = 0.0;
-    device_reduce_dot(ctx, d_dghat, t->d_ghat, n_asu, &dlogk);
-    if (out_dL_dlogk) *out_dL_dlogk = dlogk;
+    {
+        double dlogk = 0.0;
+        device_reduce_dot(ctx, d_dghat, t->d_ghat, n_asu, &dlogk);
+        if (out_dL_dlogk) *out_dL_dlogk = dlogk;
 
-    int nb_p = (int)((n_asu + 255) / 256);
-    int nb_v = (int)((nvox + 255) / 256);
-    int nb_c = (int)((ncplx + 255) / 256);
+        int nb_p = (int)((n_asu + 255) / 256);
+        int nb_v = (int)((nvox + 255) / 256);
+        int nb_c = (int)((ncplx + 255) / 256);
 
-    k_asu_div_mult_to_full<<<nb_v, 256>>>(
-        d_dghat, ctx->d_orbit_mult, ctx->d_full_to_asu, scale_k / rho_bulk, ctx->d_scratch_r1, nvox
-    );
-    SNF_CUFFT_CHECK(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1));
+        k_asu_div_mult_to_full<<<nb_v, 256>>>(
+            d_dghat, ctx->d_orbit_mult, ctx->d_full_to_asu, scale_k / rho_bulk, ctx->d_scratch_r1, nvox
+        );
+        SNF_CUFFT_GOTO(cufftExecD2Z(ctx->plan_d2z[1], ctx->d_scratch_r1, ctx->d_scratch_c1), rc, cleanup_mb_bwd);
 
-    k_multib_prep_bwd_cplx<<<nb_c, 256>>>(
-        ctx->d_scratch_c1, d_act_ks, n_act, use_h,
-        ctx->d_B_levels, ctx->d_stol2, ctx->d_f_water_0, ctx->d_f_H_0,
-        ncplx, ctx->d_batch_c
-    );
-    SNF_CUFFT_CHECK(cufftExecZ2D(ctx->plan_z2d[total_b], ctx->d_batch_c, ctx->d_batch_r));
+        k_multib_prep_bwd_cplx<<<nb_c, 256>>>(
+            ctx->d_scratch_c1, d_act_ks, n_act, use_h,
+            ctx->d_B_levels, ctx->d_stol2, ctx->d_f_water_0, ctx->d_f_H_0,
+            ncplx, ctx->d_batch_c
+        );
+        SNF_CUFFT_GOTO(cufftExecZ2D(ctx->plan_z2d[total_b], ctx->d_batch_c, ctx->d_batch_r), rc, cleanup_mb_bwd);
 
-    k_multib_unpack_bwd_asu<<<nb_p, 256>>>(
-        ctx->d_batch_r, d_act_ks, n_act, use_h,
-        ctx->d_asu_reps, ctx->d_orbit_mult, ctx->n_bulk / (double)nvox,
-        n_asu, nvox, d_duO, d_duH
-    );
+        k_multib_unpack_bwd_asu<<<nb_p, 256>>>(
+            ctx->d_batch_r, d_act_ks, n_act, use_h,
+            ctx->d_asu_reps, ctx->d_orbit_mult, ctx->n_bulk / (double)nvox,
+            n_asu, nvox, d_duO, d_duH
+        );
 
-    k_multib_gather_bwd<<<nb_p, 256>>>(
-        t->d_gO_eff, t->d_gH_eff, t->d_mw_eff, t->d_z_saved, t->d_dz_draw,
-        d_duO, d_duH, M_eff, use_h, n_asu, t->z0_basis, t->dz_basis,
-        d_dgO, d_dgH, d_dz
-    );
+        k_multib_gather_bwd<<<nb_p, 256>>>(
+            t->d_gO_eff, t->d_gH_eff, t->d_mw_eff, t->d_z_saved, t->d_dz_draw,
+            d_duO, d_duH, M_eff, use_h, n_asu, t->z0_basis, t->dz_basis,
+            d_dgO, d_dgH, d_dz
+        );
 
-    SNF_CUDA_CHECK(cudaMemcpy(h_dL_dgO_eff, d_dgO, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
-    if (use_h && h_dL_dgH_eff) {
-        SNF_CUDA_CHECK(cudaMemcpy(h_dL_dgH_eff, d_dgH, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
+        SNF_CUDA_GOTO(cudaMemcpy(h_dL_dgO_eff, d_dgO, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_mb_bwd);
+        if (use_h && h_dL_dgH_eff) {
+            SNF_CUDA_GOTO(cudaMemcpy(h_dL_dgH_eff, d_dgH, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_mb_bwd);
+        }
+        SNF_CUDA_GOTO(cudaMemcpy(h_dL_dz_eff_raw, d_dz, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_mb_bwd);
     }
-    SNF_CUDA_CHECK(cudaMemcpy(h_dL_dz_eff_raw, d_dz, (size_t)M_eff * (size_t)n_asu * sizeof(double), cudaMemcpyDeviceToHost));
+    rc = (int)cudaGetLastError();
 
-    cudaFree(d_dghat);
-    cudaFree(d_duO);
+cleanup_mb_bwd:
+    if (d_dghat) cudaFree(d_dghat);
+    if (d_duO) cudaFree(d_duO);
     if (d_duH) cudaFree(d_duH);
-    cudaFree(d_dgO);
+    if (d_dgO) cudaFree(d_dgO);
     if (d_dgH) cudaFree(d_dgH);
-    cudaFree(d_dz);
-    cudaFree(d_act_ks);
-    return (int)cudaGetLastError();
+    if (d_dz) cudaFree(d_dz);
+    if (d_act_ks) cudaFree(d_act_ks);
+    return rc;
 }
 
 /* =========================================================================
@@ -3056,30 +3193,36 @@ SNF_EXPORT int snf_cuda_solv_to_fpart(
 ) {
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
     if (n_hkl <= 0) return 0;
-    SNF_CUDA_CHECK((cudaError_t)ensure_z2z_plan(ctx));
+    int rc_z = ensure_z2z_plan(ctx);
+    if (rc_z != 0) return rc_z;
 
+    int rc = 0;
     cufftDoubleComplex *d_z = NULL, *d_out = NULL;
     int64_t *d_hkl = NULL;
-    SNF_CUDA_CHECK(cudaMalloc(&d_z, (size_t)ctx->nvox * sizeof(cufftDoubleComplex)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_hkl, (size_t)n_hkl * 3 * sizeof(int64_t)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_out, (size_t)n_hkl * sizeof(cufftDoubleComplex)));
+    SNF_CUDA_GOTO(cudaMalloc(&d_z, (size_t)ctx->nvox * sizeof(cufftDoubleComplex)), rc, cleanup_fpart);
+    SNF_CUDA_GOTO(cudaMalloc(&d_hkl, (size_t)n_hkl * 3 * sizeof(int64_t)), rc, cleanup_fpart);
+    SNF_CUDA_GOTO(cudaMalloc(&d_out, (size_t)n_hkl * sizeof(cufftDoubleComplex)), rc, cleanup_fpart);
 
-    SNF_CUDA_CHECK(cudaMemcpy(ctx->d_scratch_r1, h_solv_3d, (size_t)ctx->nvox * sizeof(double), cudaMemcpyHostToDevice));
-    SNF_CUDA_CHECK(cudaMemcpy(d_hkl, h_hkl, (size_t)n_hkl * 3 * sizeof(int64_t), cudaMemcpyHostToDevice));
+    SNF_CUDA_GOTO(cudaMemcpy(ctx->d_scratch_r1, h_solv_3d, (size_t)ctx->nvox * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_fpart);
+    SNF_CUDA_GOTO(cudaMemcpy(d_hkl, h_hkl, (size_t)n_hkl * 3 * sizeof(int64_t), cudaMemcpyHostToDevice), rc, cleanup_fpart);
 
-    int nb_v = (int)((ctx->nvox + 255) / 256);
-    int nb_h = (int)((n_hkl + 255) / 256);
-    k_real_to_cplx<<<nb_v, 256>>>(ctx->d_scratch_r1, d_z, ctx->nvox);
-    SNF_CUFFT_CHECK(cufftExecZ2Z(ctx->plan_z2z_1, d_z, d_z, CUFFT_INVERSE));
-    k_gather_hkl<<<nb_h, 256>>>(
-        d_z, ctx->nu, ctx->nv, ctx->nw, d_hkl, n_hkl, cell_vol / (double)ctx->nvox, d_out
-    );
-    SNF_CUDA_CHECK(cudaMemcpy(h_out_cplx, d_out, (size_t)n_hkl * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost));
+    {
+        int nb_v = (int)((ctx->nvox + 255) / 256);
+        int nb_h = (int)((n_hkl + 255) / 256);
+        k_real_to_cplx<<<nb_v, 256>>>(ctx->d_scratch_r1, d_z, ctx->nvox);
+        SNF_CUFFT_GOTO(cufftExecZ2Z(ctx->plan_z2z_1, d_z, d_z, CUFFT_INVERSE), rc, cleanup_fpart);
+        k_gather_hkl<<<nb_h, 256>>>(
+            d_z, ctx->nu, ctx->nv, ctx->nw, d_hkl, n_hkl, cell_vol / (double)ctx->nvox, d_out
+        );
+        SNF_CUDA_GOTO(cudaMemcpy(h_out_cplx, d_out, (size_t)n_hkl * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost), rc, cleanup_fpart);
+    }
+    rc = (int)cudaGetLastError();
 
-    cudaFree(d_z);
-    cudaFree(d_hkl);
-    cudaFree(d_out);
-    return (int)cudaGetLastError();
+cleanup_fpart:
+    if (d_z) cudaFree(d_z);
+    if (d_hkl) cudaFree(d_hkl);
+    if (d_out) cudaFree(d_out);
+    return rc;
 }
 
 /* Shape-cached standalone Z2Z plan for solv_to_fpart(solv_3d, cell_vol, hkl) */
@@ -3140,46 +3283,52 @@ SNF_EXPORT int snf_cuda_fpart_grad_to_asu(
     int clamp_nonneg, double rho_bulk, double *h_out_grad_asu
 ) {
     SnfCudaGridCtx *ctx = (SnfCudaGridCtx *)ctx_ptr;
-    SNF_CUDA_CHECK((cudaError_t)ensure_z2z_plan(ctx));
+    int rc_z = ensure_z2z_plan(ctx);
+    if (rc_z != 0) return rc_z;
 
+    int rc = 0;
     cufftDoubleComplex *d_Q = NULL, *d_dF = NULL;
     int64_t *d_hkl = NULL;
     double *d_ghat = NULL, *d_out_asu = NULL;
 
-    SNF_CUDA_CHECK(cudaMalloc(&d_Q, (size_t)ctx->nvox * sizeof(cufftDoubleComplex)));
-    SNF_CUDA_CHECK(cudaMemset(d_Q, 0, (size_t)ctx->nvox * sizeof(cufftDoubleComplex)));
-    SNF_CUDA_CHECK(cudaMalloc(&d_out_asu, (size_t)ctx->n_asu * sizeof(double)));
+    SNF_CUDA_GOTO(cudaMalloc(&d_Q, (size_t)ctx->nvox * sizeof(cufftDoubleComplex)), rc, cleanup_fpgrad);
+    SNF_CUDA_GOTO(cudaMemset(d_Q, 0, (size_t)ctx->nvox * sizeof(cufftDoubleComplex)), rc, cleanup_fpgrad);
+    SNF_CUDA_GOTO(cudaMalloc(&d_out_asu, (size_t)ctx->n_asu * sizeof(double)), rc, cleanup_fpgrad);
     if (clamp_nonneg) {
-        SNF_CUDA_CHECK(cudaMalloc(&d_ghat, (size_t)ctx->n_asu * sizeof(double)));
-        SNF_CUDA_CHECK(cudaMemcpy(d_ghat, h_ghat, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice));
+        SNF_CUDA_GOTO(cudaMalloc(&d_ghat, (size_t)ctx->n_asu * sizeof(double)), rc, cleanup_fpgrad);
+        SNF_CUDA_GOTO(cudaMemcpy(d_ghat, h_ghat, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyHostToDevice), rc, cleanup_fpgrad);
     }
     if (n_hkl > 0) {
-        SNF_CUDA_CHECK(cudaMalloc(&d_hkl, (size_t)n_hkl * 3 * sizeof(int64_t)));
-        SNF_CUDA_CHECK(cudaMalloc(&d_dF, (size_t)n_hkl * sizeof(cufftDoubleComplex)));
-        SNF_CUDA_CHECK(cudaMemcpy(d_hkl, h_hkl, (size_t)n_hkl * 3 * sizeof(int64_t), cudaMemcpyHostToDevice));
-        SNF_CUDA_CHECK(cudaMemcpy(d_dF, h_dF_cplx, (size_t)n_hkl * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice));
+        SNF_CUDA_GOTO(cudaMalloc(&d_hkl, (size_t)n_hkl * 3 * sizeof(int64_t)), rc, cleanup_fpgrad);
+        SNF_CUDA_GOTO(cudaMalloc(&d_dF, (size_t)n_hkl * sizeof(cufftDoubleComplex)), rc, cleanup_fpgrad);
+        SNF_CUDA_GOTO(cudaMemcpy(d_hkl, h_hkl, (size_t)n_hkl * 3 * sizeof(int64_t), cudaMemcpyHostToDevice), rc, cleanup_fpgrad);
+        SNF_CUDA_GOTO(cudaMemcpy(d_dF, h_dF_cplx, (size_t)n_hkl * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice), rc, cleanup_fpgrad);
         int nb_h = (int)((n_hkl + 255) / 256);
         k_scatter_hkl<<<nb_h, 256>>>(d_hkl, d_dF, n_hkl, ctx->nu, ctx->nv, ctx->nw, d_Q);
     }
 
-    SNF_CUFFT_CHECK(cufftExecZ2Z(ctx->plan_z2z_1, d_Q, d_Q, CUFFT_FORWARD));
-    int nb_v = (int)((ctx->nvox + 255) / 256);
-    int nb_p = (int)((ctx->n_asu + 255) / 256);
-    k_cplx_real_clamp_grad<<<nb_v, 256>>>(
-        d_Q, d_ghat, ctx->d_full_to_asu, ctx->cell_vol / (double)ctx->nvox,
-        rho_bulk, clamp_nonneg, ctx->d_scratch_r1, ctx->nvox
-    );
-    k_full_to_asu_grad<<<nb_p, 256>>>(
-        ctx->d_scratch_r1, ctx->d_orbit_offsets, ctx->d_orbit_order, rho_bulk, d_out_asu, ctx->n_asu
-    );
-    SNF_CUDA_CHECK(cudaMemcpy(h_out_grad_asu, d_out_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost));
+    SNF_CUFFT_GOTO(cufftExecZ2Z(ctx->plan_z2z_1, d_Q, d_Q, CUFFT_FORWARD), rc, cleanup_fpgrad);
+    {
+        int nb_v = (int)((ctx->nvox + 255) / 256);
+        int nb_p = (int)((ctx->n_asu + 255) / 256);
+        k_cplx_real_clamp_grad<<<nb_v, 256>>>(
+            d_Q, d_ghat, ctx->d_full_to_asu, ctx->cell_vol / (double)ctx->nvox,
+            rho_bulk, clamp_nonneg, ctx->d_scratch_r1, ctx->nvox
+        );
+        k_full_to_asu_grad<<<nb_p, 256>>>(
+            ctx->d_scratch_r1, ctx->d_orbit_offsets, ctx->d_orbit_order, rho_bulk, d_out_asu, ctx->n_asu
+        );
+        SNF_CUDA_GOTO(cudaMemcpy(h_out_grad_asu, d_out_asu, (size_t)ctx->n_asu * sizeof(double), cudaMemcpyDeviceToHost), rc, cleanup_fpgrad);
+    }
+    rc = (int)cudaGetLastError();
 
-    cudaFree(d_Q);
+cleanup_fpgrad:
+    if (d_Q) cudaFree(d_Q);
     if (d_dF) cudaFree(d_dF);
     if (d_hkl) cudaFree(d_hkl);
     if (d_ghat) cudaFree(d_ghat);
-    cudaFree(d_out_asu);
-    return (int)cudaGetLastError();
+    if (d_out_asu) cudaFree(d_out_asu);
+    return rc;
 }
 
 __global__ static void k_calc_fcalc(

@@ -369,7 +369,10 @@ def _extract_pdb_solute_alt_heavy_atoms(target_path: str, alt: str = "all"):
                 if alt != "all" and alt_s and alt_s != alt:
                     continue
                 if not alt_s or alt != "all":
-                    blank_xyz.append(a.pos.tolist())
+                    # Partial-occupancy blank-altloc atoms (< 0.95, e.g. disordered ARG sidechain at occ=0.50) are
+                    # vacant in (1 - occ) of conformers; let per-conformer conf_hv_trees govern their clearance & occ_cap.
+                    if alt != "all" or float(a.occ) >= 0.95:
+                        blank_xyz.append(a.pos.tolist())
                 else:
                     by_alt_xyz.setdefault(alt_s, []).append(a.pos.tolist())
                     by_alt_occ.setdefault(alt_s, []).append(float(a.occ))
@@ -397,7 +400,8 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
                             exact_shape=None, alt: str = "all", nconf: int = 32, mode: str = "auto",
                             bmob_preset: str = None, members_override=None, weights_override=None,
                             cell_override=None, sg_override=None, charges_override=None, complete_h: bool = True,
-                            condense: str = "auto", divots_pdb_out: str = None, residual_bulk_out: str = None):
+                            condense: str = "auto", divots_pdb_out: str = None, residual_bulk_out: str = None,
+                            bisos_override=None):
     """Predict `(cell, sg, grid, members, want_3d, cannot_3d, solv_3d)` for any PDB/mmCIF or member directory."""
     from .condense import condense_hydration_divots, write_predicted_divots_pdb
 
@@ -408,24 +412,36 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
     do_condense = _resolve_condense_flag(condense, spec)
     need_cond_pass = bool(do_condense or divots_pdb_out or residual_bulk_out)
 
-    if bmob_preset is not None and members_override is None:
-        st = _sample_structure_for_target(target_path)
-        cell, sg = resolve_crystal_symmetry(
-            cell_override or st.cell,
-            sg_override or st.spacegroup_hm,
-            source_desc=str(target_path),
-        )
-        if need_q:
-            members, bisos, wts, charges = load_ensemble_with_bfac(
-                target_path, nconf=nconf, two_type_heavy_only=two_type, mode=mode, alt=alt,
-                use_lp=need_lp, return_charges=True, complete_h=complete_h,
+    if bmob_preset is not None and (members_override is None or bisos_override is not None):
+        if members_override is not None:
+            members = members_override
+            bisos = bisos_override
+            wts = (
+                np.asarray(weights_override, dtype=np.float64)
+                if weights_override is not None
+                else np.full(len(members), 1.0 / len(members), dtype=np.float64)
             )
+            wts = wts / wts.sum()
+            charges = charges_override
+            cell, sg = resolve_crystal_symmetry(cell_override, sg_override, source_desc="members_override")
         else:
-            members, bisos, wts = load_ensemble_with_bfac(
-                target_path, nconf=nconf, two_type_heavy_only=two_type, mode=mode, alt=alt,
-                use_lp=need_lp, return_charges=False, complete_h=complete_h,
+            st = _sample_structure_for_target(target_path)
+            cell, sg = resolve_crystal_symmetry(
+                cell_override or st.cell,
+                sg_override or st.spacegroup_hm,
+                source_desc=str(target_path),
             )
-            charges = None
+            if need_q:
+                members, bisos, wts, charges = load_ensemble_with_bfac(
+                    target_path, nconf=nconf, two_type_heavy_only=two_type, mode=mode, alt=alt,
+                    use_lp=need_lp, return_charges=True, complete_h=complete_h,
+                )
+            else:
+                members, bisos, wts = load_ensemble_with_bfac(
+                    target_path, nconf=nconf, two_type_heavy_only=two_type, mode=mode, alt=alt,
+                    use_lp=need_lp, return_charges=False, complete_h=complete_h,
+                )
+                charges = None
 
         shape = (
             tuple(int(k) for k in exact_shape)
@@ -444,22 +460,23 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
             )
             aux = None
         mob_feat = build_mobility_features(grid, members, bisos, two_type_heavy_only=two_type)
-        mob_asu = reduce_mobility_features_to_asu(mob_feat, wts)
         phys_spec = PhysicalBMobSpec()
         pdict = load_bmob_phys_preset(bmob_preset)
         psi = phys_spec.pack(
             alpha_prot=pdict["alpha_prot"], B0=pdict["B0"], dB_unteth=pdict["dB_unteth"],
             gamma_teth=pdict["gamma_teth"], B_far=pdict["B_far"], d_far=pdict["d_far"]
         )
-        z_phys, _, _ = phys_spec.forward_with_pullback(mob_asu, psi)
+        z_phys, _, _ = phys_spec.forward_with_pullback(mob_feat, psi)
         if spec.use_bintr:
             _, _, _, _, _, _, _, psi_bintr, _ = spec.unpack_ext(theta)
             b_intr_asu, _ = eval_bintr_asu_and_pullback(
                 grid.n_asu, aux.get("T_pin_asu"), aux.get("P_near_asu"), psi_bintr
             )
-            z_render = np.log(np.maximum(np.exp(z_phys) - b_intr_asu[None, :], 0.65))
+            b_intr_bcast = b_intr_asu[None, :] if b_intr_asu.ndim == 1 else b_intr_asu
+            z_render = np.log(np.maximum(np.exp(z_phys) - b_intr_bcast, 0.65))
         else:
             b_intr_asu = None
+            b_intr_bcast = None
             z_render = z_phys
         renderer = MultiBRenderer(grid)
         g_hat_asu, B_eff_asu, _ = renderer.render_and_pullback(
@@ -469,10 +486,15 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
         cannot_3d = 1.0 - np.clip(want_3d / 0.5, 0.0, 1.0)
         solv_3d = np.maximum(grid.asu_to_full_3d(g_hat_asu) * RHO_BULK, 0.0)
         if need_cond_pass:
-            # G1: Pass actual rendered B_eff_asu in aux['B_tot_asu'] and B_anchor_asu=None so condensation
-            # sharpens stiff 3D basins to their Hessian width capped at Stage-I B_eff_asu (never 43 A^2).
+            # G1: Pass per-pose B_tot_m and actual rendered B_eff_asu in aux['B_tot_asu'] with B_anchor_asu=None
+            # so condensation sharpens stiff 3D basins to their active-pose B without cross-pose smearing.
+            aux["B_tot_m"] = (
+                np.maximum(np.exp(z_render) + b_intr_bcast, 1e-12)
+                if b_intr_bcast is not None else np.exp(z_render)
+            )
             aux["B_tot_asu"] = B_eff_asu
-            aux["pdb_alt_hv"] = _extract_pdb_solute_alt_heavy_atoms(target_path, alt=alt)
+            if members_override is None and target_path is not None:
+                aux["pdb_alt_hv"] = _extract_pdb_solute_alt_heavy_atoms(target_path, alt=alt)
             solv_cond_3d, divot_recs, res_bulk_3d = condense_hydration_divots(
                 grid, solv_3d, gO_asu, aux, B_map=B_map, B_anchor_asu=None, return_residual_bulk=True
             )
@@ -555,3 +577,198 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
         if do_condense:
             solv_3d = solv_cond_3d
     return cell, sg, grid, members, want_3d, cannot_3d, solv_3d
+
+
+def place_explicit_waters_from_solvent(
+    pdb_path: str,
+    out_prefix: str,
+    hkl_mtz: str = None,
+    dmin: float = None,
+    weights: str = "v3_kl",
+    B_map: float = 5.0,
+    bmob_preset: str = "dry_a4",
+    grid_spacing: float = 0.45,
+    exact_shape=None,
+    nconf: int = 32,
+    mode: str = "auto",
+    min_occ: float = 0.20,
+    min_dist_existing_wat: float = 2.20,
+    chain_id: str = "W",
+    complete_h: bool = True,
+):
+    """Place explicit `HOH` atoms at predicted hydration sites into `pdb_path` and write matched displaced continuum.
+
+    Recommended route when ordered crystal water peaks (e.g. next to disordered or partial-occupancy Arginine)
+    need full occupancy/B refinement in `FCALC` without over-sharpening unrefined `FPART` beads:
+      1. Predicts multi-conformer hydration sites (`weights='v3_kl'` by default for conditional OZ + guanidinium forks)
+         while preserving smooth continuous `solv_3d` (`weights='l2'` if preferred, or same `weights`).
+      2. Filters candidate sites against all existing `HOH/WAT/DOD` atoms across crystal symmetry (`>= min_dist_existing_wat`)
+         and uses full open-basin occupancy `occ_basin <= occ_cap` (with altloc tag when appropriate).
+      3. Writes `{out_prefix}_with_waters.pdb`, `{out_prefix}_bulk.ccp4` (with both existing and newly placed `HOH`
+         cleanly displaced so `FCALC + FPART` never double-counts electrons), and optional `{out_prefix}_fpart.mtz`.
+    """
+    import tempfile
+
+    if os.path.isdir(str(pdb_path)):
+        raise ValueError(f"place_explicit_waters_from_solvent requires a PDB/mmCIF file, got directory {pdb_path!r}")
+
+    out_dir = os.path.dirname(os.path.abspath(out_prefix))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    with tempfile.NamedTemporaryFile(suffix=".pdb", delete=False) as tf:
+        tmp_div_pdb = tf.name
+    try:
+        cell, sg, grid, _, want_3d, cannot_3d, solv_3d = predict_maps_for_target(
+            pdb_path,
+            weights=weights,
+            B_map=B_map,
+            grid_spacing=grid_spacing,
+            exact_shape=exact_shape,
+            nconf=nconf,
+            mode=mode,
+            bmob_preset=bmob_preset,
+            complete_h=complete_h,
+            condense="off",
+            divots_pdb_out=tmp_div_pdb,
+        )
+        st_div = gemmi.read_structure(tmp_div_pdb)
+        raw_cands = []
+        # Parse OCC_BASIN from REMARK 3 lines written by write_predicted_divots_pdb
+        occ_basin_by_seq = {}
+        for rem in st_div.raw_remarks:
+            if "DIVOT " in rem and "OCC_BASIN=" in rem:
+                toks = rem.split()
+                try:
+                    d_idx = int(toks[toks.index("DIVOT") + 1])
+                    for tk in toks:
+                        if tk.startswith("OCC_BASIN="):
+                            occ_basin_by_seq[d_idx] = float(tk.split("=", 1)[1])
+                except (ValueError, IndexError):
+                    pass
+        if len(st_div) > 0:
+            for ch in st_div[0]:
+                for r in ch:
+                    for a in r:
+                        seq_i = int(r.seqid.num)
+                        alt_c = a.altloc.strip() if a.altloc != "\0" else ""
+                        occ_b = occ_basin_by_seq.get(seq_i, float(a.occ))
+                        raw_cands.append({
+                            "xyz": np.array([float(a.pos.x), float(a.pos.y), float(a.pos.z)], dtype=np.float64),
+                            "occ": float(occ_b),
+                            "b_iso": float(a.b_iso),
+                            "altloc": alt_c,
+                        })
+    finally:
+        if os.path.isfile(tmp_div_pdb):
+            try:
+                os.remove(tmp_div_pdb)
+            except OSError:
+                pass
+
+    st = gemmi.read_structure(str(pdb_path))
+    exist_wx_list, exist_wo_list, exist_walt_list = [], [], []
+    for ch in st[0]:
+        for r in ch:
+            if r.name not in ("HOH", "WAT", "DOD"):
+                continue
+            for a in r:
+                if a.element.name in ("H", "D") or a.occ <= 0:
+                    continue
+                exist_wx_list.append(a.pos.tolist())
+                exist_wo_list.append(float(a.occ))
+                exist_walt_list.append(a.altloc.strip() if a.altloc != "\0" else "")
+    exist_wx = np.array(exist_wx_list, dtype=np.float64) if exist_wx_list else np.zeros((0, 3), dtype=np.float64)
+    exist_tree = None
+    SW_ex = None
+    Swi_ex = None
+    if len(exist_wx) > 0:
+        SW_ex, Swi_ex = grid.sym_expand(exist_wx, cutoff_A=float(min_dist_existing_wat) + 1.0, dedup_self=True)
+        if len(SW_ex) > 0:
+            exist_tree = cKDTree(SW_ex)
+
+    accepted = []
+    for cand in raw_cands:
+        if cand["occ"] < float(min_occ):
+            continue
+        xf = grid.F @ cand["xyz"]
+        xw = (xf - np.floor(xf)) @ grid.O.T
+        if exist_tree is not None:
+            close_ex = exist_tree.query_ball_point(xw, float(min_dist_existing_wat))
+            if close_ex:
+                c_alt = cand["altloc"]
+                clash_ex = False
+                for k_ex in close_ex:
+                    d_ex = float(np.linalg.norm(SW_ex[k_ex] - xw))
+                    ex_alt = exist_walt_list[int(Swi_ex[k_ex])]
+                    # Mutually exclusive non-blank altlocs ('A' vs 'B') may sit >= 1.00 A apart; same/blank altlocs require >= min_dist_existing_wat
+                    if d_ex < 1.00 or (not c_alt) or (not ex_alt) or (c_alt == ex_alt):
+                        clash_ex = True
+                        break
+                if clash_ex:
+                    continue
+        accepted.append(cand)
+
+    # Choose water chain & starting residue sequence number
+    wat_chain = None
+    max_seq = 0
+    for ch in st[0]:
+        for r in ch:
+            if r.seqid.num > max_seq and (ch.name == chain_id or r.name in ("HOH", "WAT", "DOD")):
+                max_seq = int(r.seqid.num)
+            if r.name in ("HOH", "WAT", "DOD") and wat_chain is None:
+                wat_chain = ch
+    if wat_chain is None:
+        for ch in st[0]:
+            if ch.name == chain_id:
+                wat_chain = ch
+                max_seq = max([int(r.seqid.num) for r in ch] or [0])
+                break
+    if wat_chain is None:
+        wat_chain = gemmi.Chain(str(chain_id) or "W")
+        st[0].add_chain(wat_chain)
+        wat_chain = st[0][-1]
+
+    for k, cand in enumerate(accepted, start=1):
+        res = gemmi.Residue()
+        res.name = "HOH"
+        res.seqid = gemmi.SeqId(max_seq + k, " ")
+        res.het_flag = "H"
+        at = gemmi.Atom()
+        at.name = "O"
+        at.element = gemmi.Element("O")
+        if cand["altloc"]:
+            at.altloc = cand["altloc"][:1]
+        at.pos = gemmi.Position(float(cand["xyz"][0]), float(cand["xyz"][1]), float(cand["xyz"][2]))
+        at.occ = round(float(cand["occ"]), 2)
+        at.b_iso = round(float(cand["b_iso"]), 2)
+        res.add_atom(at)
+        wat_chain.add_residue(res)
+
+    out_pdb = f"{out_prefix}_with_waters.pdb"
+    st.write_pdb(out_pdb)
+
+    all_wx, all_wo = extract_ordered_waters(out_pdb)
+    bulk_3d, r_ex, e_disp = displace_ordered_waters(grid, solv_3d, all_wx, all_wo)
+
+    write_ccp4(f"{out_prefix}_solvent.ccp4", solv_3d, cell, sg)
+    write_ccp4(f"{out_prefix}_bulk.ccp4", bulk_3d, cell, sg)
+    fpart_path = None
+    if hkl_mtz and os.path.isfile(str(hkl_mtz)):
+        fpart_path = f"{out_prefix}_fpart.mtz"
+        write_fpart_mtz_on_hkl(bulk_3d, cell, str(hkl_mtz), fpart_path, sg=sg)
+    elif dmin is not None and str(dmin).lower() != "none":
+        fpart_path = f"{out_prefix}_fpart.mtz"
+        write_fpart_mtz_to_dmin(bulk_3d, cell, sg, float(dmin), fpart_path)
+
+    return {
+        "out_pdb": out_pdb,
+        "solvent_ccp4": f"{out_prefix}_solvent.ccp4",
+        "bulk_ccp4": f"{out_prefix}_bulk.ccp4",
+        "fpart_mtz": fpart_path,
+        "n_existing_waters": int(len(exist_wx)),
+        "n_placed_waters": int(len(accepted)),
+        "n_total_waters": int(len(all_wx)),
+        "r_displace_A": round(float(r_ex), 3),
+        "displaced_electrons_cell": round(float(e_disp), 2),
+    }

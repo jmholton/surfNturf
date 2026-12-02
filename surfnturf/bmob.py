@@ -38,7 +38,9 @@ from .field import (
     smoothness_penalty_and_grad, param_bounds
 )
 from .accel import (
+    MAX_ACCEL_TYPES,
     get_backend,
+    parse_omp_threads,
     accel_eval_pmf_tensors,
     accel_eval_sol_hb,
     accel_eval_mobility,
@@ -200,6 +202,8 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
 
     all_alts = set()
     any_h_split_on_blank_hv = False
+    has_partial_blank_hv = False
+    has_sub_unit_alt = False
     n_pos_hv = 0
     split_res_sets = []
     split_q_first = []
@@ -222,6 +226,8 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
                         r_hv_by_alt.setdefault(alt_s, []).append(float(a.occ))
                     else:
                         r_blank_hv = True
+                        if float(a.occ) < 0.95:
+                            has_partial_blank_hv = True
                 elif is_h and a.occ > 0 and alt_s:
                     r_alt_h_letters.add(alt_s)
                 elif not is_h and alt_s:
@@ -232,6 +238,8 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
                 tot_q = sum(float(np.mean(v)) for v in r_hv_by_alt.values())
                 if tot_q > 1e-6:
                     split_q_first.append((l0, float(np.mean(r_hv_by_alt[l0])) / tot_q))
+                    if tot_q < 0.95:
+                        has_sub_unit_alt = True
             if r_blank_hv and not r_alt_hv and r_alt_h_letters:
                 any_h_split_on_blank_hv = True
                 all_alts.update(r_alt_h_letters)
@@ -239,7 +247,9 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
     if n_pos_hv == 0:
         raise ValueError(f"{path_or_dir}: no non-water heavy atoms with occupancy > 0 found")
 
-    if not all_alts and not any_h_split_on_blank_hv:
+    if (nconf <= 1 and not all_alts and not any_h_split_on_blank_hv) or (
+        not all_alts and not any_h_split_on_blank_hv and not has_partial_blank_hv
+    ):
         al = []
         for ch_idx, ch in enumerate(st[0]):
             for r in ch:
@@ -255,21 +265,27 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
     first_alt = sorted(all_alts)[0] if all_alts else ''
     q_first_vals = [qf for (l0, qf) in split_q_first if l0 == first_alt]
     letters_auto_safe = (
-        all_alts.issubset({'A', 'B'})
+        bool(all_alts)
+        and all_alts.issubset({'A', 'B'})
+        and (not has_partial_blank_hv)
+        and (not has_sub_unit_alt)
         and all(s == all_alts for s in split_res_sets)
         and (len(q_first_vals) <= 1 or (max(q_first_vals) - min(q_first_vals)) <= 0.08)
     )
     use_letters = (mode == 'letters') or (mode == 'auto' and letters_auto_safe)
-    if use_letters:
+    if use_letters and all_alts:
         letters = sorted(all_alts)
         mem_lists = {L: [] for L in letters}
+        vac_list = []
         occ_lists = {L: [] for L in letters}
+        res_tot_occs = []
         for ch_idx, ch in enumerate(st[0]):
             for r in ch:
                 if r.name in ('HOH', 'WAT', 'DOD'):
                     continue
                 ch_tag, ic_tag = _gemmi_chain_icode(ch_idx, ch, r)
                 blank_atoms = []
+                blank_full = []
                 blank_hv = False
                 any_alt_hv = False
                 by_alt_raw = {}
@@ -281,12 +297,17 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
                     if not alt_s:
                         if a.occ > 0:
                             blank_atoms.append(rec)
+                            if float(a.occ) >= 0.95 or is_h:
+                                blank_full.append(rec)
                             if not is_h:
                                 blank_hv = True
                     else:
                         if not is_h:
                             any_alt_hv = True
                         by_alt_raw.setdefault(alt_s, []).append((rec, a.occ, a.element.name))
+                vac_list.extend(blank_full if nconf > 1 else blank_atoms)
+                r_tot = 0.0
+                r_has_alt = False
                 for L in letters:
                     mem_lists[L].extend(blank_atoms)
                     if L in by_alt_raw:
@@ -294,12 +315,20 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
                         if hv_occs:
                             mem_lists[L].extend([rec for (rec, occ, el) in by_alt_raw[L] if occ > 0 or el in ('H', 'D')])
                             occ_lists[L].extend(hv_occs)
+                            r_tot += float(np.mean(hv_occs))
+                            r_has_alt = True
                         elif blank_hv and not any_alt_hv:
                             h_occs = [occ for (_, occ, _) in by_alt_raw[L] if occ > 0]
                             if h_occs:
                                 mem_lists[L].extend([rec for (rec, occ, _) in by_alt_raw[L] if occ > 0])
                                 occ_lists[L].extend(h_occs)
+                if r_has_alt:
+                    res_tot_occs.append(r_tot)
         wts = np.array([np.mean(occ_lists[L]) if occ_lists[L] else 1.0 for L in letters], dtype=np.float64)
+        mean_tot = float(np.mean(res_tot_occs)) if res_tot_occs else float(wts.sum())
+        if nconf > 1 and 0.0 < mean_tot < 0.95 and float(wts.sum()) < 0.95:
+            w_vac = 1.0 - float(wts.sum())
+            return _finish([mem_lists[L] for L in letters] + [vac_list], np.append(wts, w_vac))
         wts = wts / wts.sum()
         return _finish([mem_lists[L] for L in letters], wts)
 
@@ -327,8 +356,13 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
             if r.name in ('HOH', 'WAT', 'DOD'):
                 continue
             ch_tag, ic_tag = _gemmi_chain_icode(ch_idx, ch, r)
-            blank_atoms = []
-            blank_hv = False
+            blank_hv_pts = [
+                (a.pos.tolist(), min(float(a.occ), 1.0))
+                for a in r
+                if (a.altloc == '\0' or not a.altloc.strip()) and a.element.name not in ('H', 'D') and a.occ > 0
+            ]
+            blank_atoms_eff = []
+            blank_hv = bool(blank_hv_pts)
             any_alt_hv = False
             by_alt_raw = {}
             for a in r:
@@ -336,11 +370,22 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
                         _atom_biso_from_gemmi(a), ch_tag, ic_tag)
                 if a.altloc == '\0' or not a.altloc.strip():
                     if a.occ > 0:
-                        blank_atoms.append(rec8)
                         if a.element.name not in ('H', 'D'):
-                            blank_hv = True
+                            eff = min(float(a.occ), 1.0)
+                        else:
+                            p_occ = 1.0
+                            ap = a.pos.tolist()
+                            best_d2 = 99.0
+                            for hp, ho in blank_hv_pts:
+                                d2 = (ap[0] - hp[0]) ** 2 + (ap[1] - hp[1]) ** 2 + (ap[2] - hp[2]) ** 2
+                                if d2 < best_d2:
+                                    best_d2 = d2
+                                    if d2 <= 1.35 ** 2:
+                                        p_occ = ho
+                            eff = min(float(a.occ), p_occ, 1.0)
+                        blank_atoms_eff.append((rec8, eff))
                 else:
-                    if a.element.name not in ('H', 'D'):
+                    if a.element.name not in ('H', 'D') and a.occ > 0:
                         any_alt_hv = True
                     by_alt_raw.setdefault(a.altloc.strip(), []).append((rec8, a.occ))
             by_alt = {}
@@ -356,17 +401,29 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
                         by_alt[L] = [r8 for (r8, occ) in recs if occ > 0]
                         hv_weights[L] = float(np.mean(h_occs))
             if not by_alt:
-                for m in range(nconf):
-                    mem_recs[m].extend(blank_atoms)
+                for m, q in enumerate(quantiles):
+                    if nconf > 1:
+                        mem_recs[m].extend([r8 for (r8, eff) in blank_atoms_eff if eff >= 0.95 or eff > q])
+                    else:
+                        mem_recs[m].extend([r8 for (r8, _) in blank_atoms_eff])
                 continue
             letters = sorted(by_alt.keys())
             weights = np.array([hv_weights[L] for L in letters], dtype=np.float64)
-            weights = weights / weights.sum()
+            tot_w = float(weights.sum())
+            has_vac = bool(nconf > 1 and any_alt_hv and 0.0 < tot_w < 0.95)
+            if not has_vac:
+                weights = weights / tot_w
             cum = np.cumsum(weights)
             for m, q in enumerate(quantiles):
-                mem_recs[m].extend(blank_atoms)
-                k = min(int(np.searchsorted(cum, q, side='right')), len(letters) - 1)
-                mem_recs[m].extend(by_alt[letters[k]])
+                if nconf > 1:
+                    mem_recs[m].extend([r8 for (r8, eff) in blank_atoms_eff if eff >= 0.95 or eff > q])
+                else:
+                    mem_recs[m].extend([r8 for (r8, _) in blank_atoms_eff])
+                idx_s = int(np.searchsorted(cum, q, side='right'))
+                if idx_s < len(letters):
+                    mem_recs[m].extend(by_alt[letters[idx_s]])
+                elif not has_vac:
+                    mem_recs[m].extend(by_alt[letters[-1]])
     wts = np.full(nconf, 1.0 / nconf, dtype=np.float64)
     return _finish(mem_recs, wts)
 
@@ -386,7 +443,8 @@ def reduce_mobility_features_to_asu(mob_feat: MobilityFeatures, mw):
     if mob_feat.d_min.shape[0] == 1:
         return mob_feat
     mw_col = np.asarray(mw, dtype=np.float64)[:, None]
-    w_open = mw_col * (1e-3 + expit((mob_feat.d_min - 2.05) / 0.20))
+    # Midpoint 2.40 A cleanly excludes sterically clashing rotamers (< 2.25 A) from contaminating open-state B_prot
+    w_open = mw_col * (1e-3 + expit((mob_feat.d_min - 2.40) / 0.18))
     w_norm = w_open / np.sum(w_open, axis=0, keepdims=True)
     return MobilityFeatures(
         np.sum(w_norm * mob_feat.d_min, axis=0, keepdims=True),
@@ -457,12 +515,16 @@ def build_mobility_features(grid: ASUGrid, members, members_biso, two_type_heavy
         bi = Sb[ai]
         poli = Spol[ai]
 
-        w_c = np.exp(-np.maximum(d - 2.4, 0.0) / 0.65) * expit((3.8 - d) / 0.30)
+        b_cl = np.maximum(bi, 2.0)
+        inv_b = 20.0 / (b_cl + 10.0)
+        s_stiff = np.where(poli, 2.0, 1.0) * (inv_b * inv_b)
+
+        w_c = np.exp(-np.maximum(d - 2.4, 0.0) / 0.65) * expit((3.8 - d) / 0.30) * s_stiff
         w_sum = np.bincount(pi, weights=w_c, minlength=n_asu)
         wb_sum = np.bincount(pi, weights=w_c * bi, minlength=n_asu)
         B_prot[m] = (wb_sum + 1e-3 * b_nearest) / (w_sum + 1e-3)
 
-        w_tb = expit((3.2 - d) / 0.18)
+        w_tb = expit((3.2 - d) / 0.18) * s_stiff
         wtb_sum = np.bincount(pi, weights=w_tb, minlength=n_asu)
         wbtb_sum = np.bincount(pi, weights=w_tb * bi, minlength=n_asu)
         B_prot_tb32[m] = (wbtb_sum + 1e-3 * b_nearest) / (wtb_sum + 1e-3)
@@ -542,7 +604,8 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
     N_tether = np.zeros((M, n_asu), dtype=np.float64)
 
     bk = get_backend()
-    tree_pts = cKDTree(pts) if bk == 'python' else None
+    use_accel_pmf = (bk != 'python' and int(n_types) <= MAX_ACCEL_TYPES)
+    tree_pts = cKDTree(pts) if (not use_accel_pmf) else None
 
     def _work_one(m):
         xyz, typ = members[m]
@@ -556,7 +619,7 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
         SX, Si = grid.sym_expand(xyz_use, cutoff_A=R_CUT, dedup_self=True)
         St = typ_use[Si]
         Sb = biso_use[Si]
-        if bk != 'python':
+        if use_accel_pmf:
             if len(SX) > 0:
                 po_m, ph_m, sh_m = accel_eval_pmf_tensors(grid, SX, St, int(n_types), bool(include_hpol), bk)
                 Phi_O[m] = po_m
@@ -697,12 +760,16 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
             bi_h = Sb[ai[hv_pair]]
             pol_h = pol_pair[hv_pair]
 
-            w_c = np.exp(-np.maximum(d_h - 2.4, 0.0) / 0.65) * expit((3.8 - d_h) / 0.30)
+            b_cl = np.maximum(bi_h, 2.0)
+            inv_b = 20.0 / (b_cl + 10.0)
+            s_stiff = np.where(pol_h, 2.0, 1.0) * (inv_b * inv_b)
+
+            w_c = np.exp(-np.maximum(d_h - 2.4, 0.0) / 0.65) * expit((3.8 - d_h) / 0.30) * s_stiff
             w_sum = np.bincount(pi_h, weights=w_c, minlength=n_asu)
             wb_sum = np.bincount(pi_h, weights=w_c * bi_h, minlength=n_asu)
             B_prot[m] = (wb_sum + 1e-3 * b_nearest) / (w_sum + 1e-3)
 
-            w_tb = expit((3.2 - d_h) / 0.18)
+            w_tb = expit((3.2 - d_h) / 0.18) * s_stiff
             wtb_sum = np.bincount(pi_h, weights=w_tb, minlength=n_asu)
             wbtb_sum = np.bincount(pi_h, weights=w_tb * bi_h, minlength=n_asu)
             B_prot_tb32[m] = (wbtb_sum + 1e-3 * b_nearest) / (wtb_sum + 1e-3)
@@ -727,18 +794,12 @@ def fast_build_asu_and_mobility(grid: ASUGrid, members, members_biso, n_types=No
     if not return_extra and not include_tet_oz and not include_epol and not need_cp:
         return Phi_O, Phi_H, steric_H, mob_feat
 
-    mw = np.asarray(member_weights if member_weights is not None else np.full(M, 1.0 / max(M, 1)), dtype=np.float64)
-    mw = mw / mw.sum()
-    F_hbsol = np.fft.rfftn(grid.asu_to_full_3d(mw @ sol_hb_m), axes=(0, 1, 2)) if include_tet_oz else None
-    T_pin_asu, P_near_asu = (
-        _reduce_pin_and_near_asu(tpin_m, pnear_m, gcore_m, mw) if include_bintr else (None, None)
-    )
     return Phi_O, Phi_H, steric_H, mob_feat, {
-        'F_hbsol': F_hbsol,
+        'F_hbsol': sol_hb_m if include_tet_oz else None,
         'E_feats': E_feats,
         'Cage_feats': Cage_feats,
-        'T_pin_asu': T_pin_asu,
-        'P_near_asu': P_near_asu,
+        'T_pin_asu': tpin_m if include_bintr else None,
+        'P_near_asu': pnear_m if include_bintr else None,
     }
 
 
@@ -821,7 +882,7 @@ class SpatialSmoother3D:
     def __init__(self, grid: ASUGrid, fwhm_A=3.2, fft_workers=None):
         self.grid = grid
         self.fwhm_A = float(fwhm_A)
-        self.fft_workers = int(fft_workers) if fft_workers is not None else max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+        self.fft_workers = int(fft_workers) if fft_workers is not None else parse_omp_threads(default=4, cap=8)
         if self.fwhm_A > 0.0:
             sigma = self.fwhm_A / (2.0 * np.sqrt(2.0 * np.log(2.0)))
             B_smooth = 8.0 * (np.pi ** 2) * (sigma ** 2)
@@ -863,7 +924,7 @@ class MultiBRenderer:
         self.grid = grid
         self.K = N_BLEVELS
         self.B_levels = B_LEVELS.copy()
-        self.fft_workers = int(fft_workers) if fft_workers is not None else max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+        self.fft_workers = int(fft_workers) if fft_workers is not None else parse_omp_threads(default=4, cap=8)
         dw = np.exp(-self.B_levels[:, None, None, None] * grid.stol2[None, :, :, :])
         self.Kw_stack = grid.f_water_0[None, :, :, :] * dw
         self.Kh_stack = grid.f_H_0[None, :, :, :] * dw
@@ -889,7 +950,11 @@ class MultiBRenderer:
         use_hpol = gH_m is not None
         w_fft = self.fft_workers
 
-        collapse_m = (z_raw_m.shape[0] == 1) and (M > 1)
+        z_in_arr = np.asarray(z_raw_m, dtype=np.float64)
+        b_intr_arr = np.maximum(np.asarray(b_intr_asu, dtype=np.float64), 0.0) if b_intr_asu is not None else None
+        b_intr_2d_multi = (b_intr_arr is not None and b_intr_arr.ndim == 2 and b_intr_arr.shape[0] > 1)
+
+        collapse_m = (z_in_arr.shape[0] == 1) and (M > 1) and (not b_intr_2d_multi)
         if collapse_m:
             gO_eff = (mw @ gO_m)[None, :]
             gH_eff = ((mw @ gH_m)[None, :]) if use_hpol else None
@@ -901,14 +966,14 @@ class MultiBRenderer:
             mw_eff = mw
             M_eff = M
 
-        if b_intr_asu is not None:
-            b_ext = np.exp(np.clip(np.asarray(z_raw_m, dtype=np.float64), -30.0, 20.0))
-            b_intr_row = np.maximum(np.asarray(b_intr_asu, dtype=np.float64), 0.0)[None, :]
-            b_tot = np.maximum(b_ext + b_intr_row, 1e-12)
+        if b_intr_arr is not None:
+            b_ext = np.exp(np.clip(z_in_arr, -30.0, 20.0))
+            b_intr_bcast = b_intr_arr[None, :] if b_intr_arr.ndim == 1 else b_intr_arr
+            b_tot = np.broadcast_to(np.maximum(b_ext + b_intr_bcast, 1e-12), (M_eff, n_asu))
             z_eff_raw = np.log(b_tot)
         else:
             b_ext = b_tot = None
-            z_eff_raw = z_raw_m
+            z_eff_raw = np.broadcast_to(z_in_arr, (M_eff, n_asu))
 
         z, dz_draw = self._softclip_z(z_eff_raw)
         s = (z - Z0_BASIS) / DZ_BASIS
@@ -1017,9 +1082,14 @@ class MultiBRenderer:
                 else:
                     dH_0 = None
                 dL_dz_eff_raw = dz_0[None, :] * dz_draw
-                if b_intr_asu is not None:
-                    dL_dz_raw = dL_dz_eff_raw * (b_ext / b_tot)
-                    dL_dBintr = np.sum(dL_dz_eff_raw / b_tot, axis=0)
+                if b_intr_arr is not None:
+                    dz_full = dL_dz_eff_raw * (b_ext / b_tot)
+                    dL_dz_raw = np.sum(dz_full, axis=0, keepdims=True) if (z_in_arr.shape[0] == 1 and M_eff > 1) else dz_full
+                    db_full = dL_dz_eff_raw / b_tot
+                    if b_intr_arr.ndim == 1:
+                        dL_dBintr = np.sum(db_full, axis=0)
+                    else:
+                        dL_dBintr = db_full
                 else:
                     dL_dz_raw = dL_dz_eff_raw
                     dL_dBintr = np.zeros(n_asu, dtype=np.float64)
@@ -1052,11 +1122,18 @@ class MultiBRenderer:
                     dL_dz += mw_gH * dwr * vH
 
             dL_dz_eff_raw = dL_dz * dz_draw
-            if b_intr_asu is not None:
-                dL_dz_raw = dL_dz_eff_raw * (b_ext / b_tot)
-                dL_dBintr = np.sum(dL_dz_eff_raw / b_tot, axis=0)
+            if b_intr_arr is not None:
+                dz_full = dL_dz_eff_raw * (b_ext / b_tot)
+                dL_dz_raw = np.sum(dz_full, axis=0, keepdims=True) if (z_in_arr.shape[0] == 1 and M_eff > 1) else dz_full
+                db_full = dL_dz_eff_raw / b_tot
+                if b_intr_arr.ndim == 1:
+                    dL_dBintr = np.sum(db_full, axis=0)
+                elif b_intr_arr.shape[0] == 1 and M_eff > 1:
+                    dL_dBintr = np.sum(db_full, axis=0, keepdims=True)
+                else:
+                    dL_dBintr = db_full
             else:
-                dL_dz_raw = dL_dz_eff_raw
+                dL_dz_raw = np.sum(dL_dz_eff_raw, axis=0, keepdims=True) if (z_in_arr.shape[0] == 1 and M_eff > 1) else dL_dz_eff_raw
                 dL_dBintr = np.zeros(n_asu, dtype=np.float64)
             if return_grad_bintr:
                 return dL_dgO_m, dL_dgH_m, dL_dz_raw, dL_dlogk, dL_dBintr

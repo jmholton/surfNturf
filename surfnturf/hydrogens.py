@@ -270,7 +270,10 @@ def _best_rotatable_xh(x_pos, parent_pos, stagger_ref_pos, d, angle_deg, acc_tre
         ph = math.radians(30.0 * k)
         u = ca * a + sa * (math.cos(ph) * p1 + math.sin(ph) * p2)
         h = x_pos + d * u
-        score = 0.05 * math.cos(2.0 * ph if planar_bias else 3.0 * ph)
+        if planar_bias:
+            score = 0.05 * math.cos(2.0 * ph) + 1e-5 * math.cos(ph)
+        else:
+            score = 0.05 * math.cos(3.0 * ph) - 1e-5 * math.cos(ph) + 2e-6 * math.sin(ph)
         if hv_tree is not None:
             d_hv, _ = hv_tree.query(h)
             if d_hv < 1.85 and float(np.linalg.norm(h - x_pos)) < d + 0.05:
@@ -291,7 +294,7 @@ def _best_rotatable_xh(x_pos, parent_pos, stagger_ref_pos, d, angle_deg, acc_tre
                     cos_xha = float(np.dot(v_hx, v_ha))  # -1.0 is linear 180 deg H-bond
                     if cos_xha < -0.35:
                         score += (-cos_xha) * math.exp(-((dh - 1.90) / 0.35) ** 2)
-        if score > best_score:
+        if best_h is None or score > best_score + 1e-9:
             best_score = score
             best_h = h
     return best_h

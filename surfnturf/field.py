@@ -30,7 +30,9 @@ from scipy.spatial import cKDTree
 from scipy.special import expit
 
 from .accel import (
+    MAX_ACCEL_TYPES,
     get_backend,
+    parse_omp_threads,
     ensure_omp_lib,
     accel_asu_to_full_3d,
     accel_full_3d_to_asu_grad,
@@ -42,6 +44,8 @@ from .accel import (
     accel_eval_sol_hb,
     accel_oz_pauli_forward,
     accel_oz_pauli_backward,
+    accel_omp_gemv_fwd,
+    accel_omp_gemv_bwd,
     accel_blur_single_b_fwd,
     accel_solv_to_fpart,
     accel_fpart_grad_to_asu,
@@ -1013,6 +1017,8 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
     st = gemmi.read_structure(path_or_dir)
     all_alts = set()
     any_h_split_on_blank_hv = False
+    has_partial_blank_hv = False
+    has_sub_unit_alt = False
     n_pos_hv = 0
     split_res_sets = []
     split_q_first = []
@@ -1035,6 +1041,8 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
                         r_hv_by_alt.setdefault(alt_s, []).append(float(a.occ))
                     else:
                         r_blank_hv = True
+                        if float(a.occ) < 0.95:
+                            has_partial_blank_hv = True
                 elif is_h and a.occ > 0 and alt_s:
                     r_alt_h_letters.add(alt_s)
                 elif not is_h and alt_s:
@@ -1045,6 +1053,8 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
                 tot_q = sum(float(np.mean(v)) for v in r_hv_by_alt.values())
                 if tot_q > 1e-6:
                     split_q_first.append((l0, float(np.mean(r_hv_by_alt[l0])) / tot_q))
+                    if tot_q < 0.95:
+                        has_sub_unit_alt = True
             if r_blank_hv and not r_alt_hv and r_alt_h_letters:
                 any_h_split_on_blank_hv = True
                 all_alts.update(r_alt_h_letters)
@@ -1052,7 +1062,9 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
     if n_pos_hv == 0:
         raise ValueError(f"{path_or_dir}: no non-water heavy atoms with occupancy > 0 found")
 
-    if not all_alts and not any_h_split_on_blank_hv:
+    if (nconf <= 1 and not all_alts and not any_h_split_on_blank_hv) or (
+        not all_alts and not any_h_split_on_blank_hv and not has_partial_blank_hv
+    ):
         al = []
         for ch_idx, ch in enumerate(st[0]):
             for r in ch:
@@ -1067,21 +1079,27 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
     first_alt = sorted(all_alts)[0] if all_alts else ''
     q_first_vals = [qf for (l0, qf) in split_q_first if l0 == first_alt]
     letters_auto_safe = (
-        all_alts.issubset({'A', 'B'})
+        bool(all_alts)
+        and all_alts.issubset({'A', 'B'})
+        and (not has_partial_blank_hv)
+        and (not has_sub_unit_alt)
         and all(s == all_alts for s in split_res_sets)
         and (len(q_first_vals) <= 1 or (max(q_first_vals) - min(q_first_vals)) <= 0.08)
     )
     use_letters = (mode == 'letters') or (mode == 'auto' and letters_auto_safe)
-    if use_letters:
+    if use_letters and all_alts:
         letters = sorted(all_alts)
         mem_lists = {L: [] for L in letters}
+        vac_list = []
         occ_lists = {L: [] for L in letters}
+        res_tot_occs = []
         for ch_idx, ch in enumerate(st[0]):
             for r in ch:
                 if r.name in ('HOH', 'WAT', 'DOD'):
                     continue
                 ch_tag, ic_tag = _gemmi_chain_icode(ch_idx, ch, r)
                 blank_atoms = []
+                blank_full = []
                 blank_hv = False
                 any_alt_hv = False
                 by_alt_raw = {}
@@ -1092,12 +1110,17 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
                     if not alt_s:
                         if a.occ > 0:
                             blank_atoms.append(rec)
+                            if float(a.occ) >= 0.95 or is_h:
+                                blank_full.append(rec)
                             if not is_h:
                                 blank_hv = True
                     else:
                         if not is_h:
                             any_alt_hv = True
                         by_alt_raw.setdefault(alt_s, []).append((rec, a.occ, a.element.name))
+                vac_list.extend(blank_full if nconf > 1 else blank_atoms)
+                r_tot = 0.0
+                r_has_alt = False
                 for L in letters:
                     mem_lists[L].extend(blank_atoms)
                     if L in by_alt_raw:
@@ -1105,12 +1128,20 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
                         if hv_occs:
                             mem_lists[L].extend([rec for (rec, occ, el) in by_alt_raw[L] if occ > 0 or el in ('H', 'D')])
                             occ_lists[L].extend(hv_occs)
+                            r_tot += float(np.mean(hv_occs))
+                            r_has_alt = True
                         elif blank_hv and not any_alt_hv:
                             h_occs = [occ for (_, occ, _) in by_alt_raw[L] if occ > 0]
                             if h_occs:
                                 mem_lists[L].extend([rec for (rec, occ, _) in by_alt_raw[L] if occ > 0])
                                 occ_lists[L].extend(h_occs)
+                if r_has_alt:
+                    res_tot_occs.append(r_tot)
         wts = np.array([np.mean(occ_lists[L]) if occ_lists[L] else 1.0 for L in letters], dtype=np.float64)
+        mean_tot = float(np.mean(res_tot_occs)) if res_tot_occs else float(wts.sum())
+        if nconf > 1 and 0.0 < mean_tot < 0.95 and float(wts.sum()) < 0.95:
+            w_vac = 1.0 - float(wts.sum())
+            return _finish([mem_lists[L] for L in letters] + [vac_list], np.append(wts, w_vac))
         wts = wts / wts.sum()
         return _finish([mem_lists[L] for L in letters], wts)
 
@@ -1137,19 +1168,35 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
             if r.name in ('HOH', 'WAT', 'DOD'):
                 continue
             ch_tag, ic_tag = _gemmi_chain_icode(ch_idx, ch, r)
-            blank_atoms = []
-            blank_hv = False
+            blank_hv_pts = [
+                (a.pos.tolist(), min(float(a.occ), 1.0))
+                for a in r
+                if (a.altloc == '\0' or not a.altloc.strip()) and a.element.name not in ('H', 'D') and a.occ > 0
+            ]
+            blank_atoms_eff = []
+            blank_hv = bool(blank_hv_pts)
             any_alt_hv = False
             by_alt_raw = {}
             for a in r:
                 rec7 = (r.seqid.num, r.name, a.name, a.element.name, a.pos.tolist(), ch_tag, ic_tag)
                 if a.altloc == '\0' or not a.altloc.strip():
                     if a.occ > 0:
-                        blank_atoms.append(rec7)
                         if a.element.name not in ('H', 'D'):
-                            blank_hv = True
+                            eff = min(float(a.occ), 1.0)
+                        else:
+                            p_occ = 1.0
+                            ap = a.pos.tolist()
+                            best_d2 = 99.0
+                            for hp, ho in blank_hv_pts:
+                                d2 = (ap[0] - hp[0]) ** 2 + (ap[1] - hp[1]) ** 2 + (ap[2] - hp[2]) ** 2
+                                if d2 < best_d2:
+                                    best_d2 = d2
+                                    if d2 <= 1.35 ** 2:
+                                        p_occ = ho
+                            eff = min(float(a.occ), p_occ, 1.0)
+                        blank_atoms_eff.append((rec7, eff))
                 else:
-                    if a.element.name not in ('H', 'D'):
+                    if a.element.name not in ('H', 'D') and a.occ > 0:
                         any_alt_hv = True
                     by_alt_raw.setdefault(a.altloc.strip(), []).append((rec7, a.occ))
             by_alt = {}
@@ -1165,17 +1212,29 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
                         by_alt[L] = [r7 for (r7, occ) in recs if occ > 0]
                         hv_weights[L] = float(np.mean(h_occs))
             if not by_alt:
-                for m in range(nconf):
-                    members_raw[m].extend(blank_atoms)
+                for m, q in enumerate(quantiles):
+                    if nconf > 1:
+                        members_raw[m].extend([r7 for (r7, eff) in blank_atoms_eff if eff >= 0.95 or eff > q])
+                    else:
+                        members_raw[m].extend([r7 for (r7, _) in blank_atoms_eff])
                 continue
             letters = sorted(by_alt.keys())
             weights = np.array([hv_weights[L] for L in letters], dtype=np.float64)
-            weights = weights / weights.sum()
+            tot_w = float(weights.sum())
+            has_vac = bool(nconf > 1 and any_alt_hv and 0.0 < tot_w < 0.95)
+            if not has_vac:
+                weights = weights / tot_w
             cum = np.cumsum(weights)
             for m, q in enumerate(quantiles):
-                members_raw[m].extend(blank_atoms)
-                k = min(int(np.searchsorted(cum, q, side='right')), len(letters) - 1)
-                members_raw[m].extend(by_alt[letters[k]])
+                if nconf > 1:
+                    members_raw[m].extend([r7 for (r7, eff) in blank_atoms_eff if eff >= 0.95 or eff > q])
+                else:
+                    members_raw[m].extend([r7 for (r7, _) in blank_atoms_eff])
+                idx_s = int(np.searchsorted(cum, q, side='right'))
+                if idx_s < len(letters):
+                    members_raw[m].extend(by_alt[letters[idx_s]])
+                elif not has_vac:
+                    members_raw[m].extend(by_alt[letters[-1]])
     wts = np.full(nconf, 1.0 / nconf, dtype=np.float64)
     return _finish(members_raw, wts)
 
@@ -1332,7 +1391,7 @@ def _compute_cage_and_pin_additive(grid: ASUGrid, tree_grid: cKDTree, xyz_sub, t
             (St == 4) | (St == 5), 2.86,
             np.where(St == 8, 2.08, np.where(St >= 10, 2.96, CAGE_CUT)),
         )
-    w_kd = max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+    w_kd = parse_omp_threads(default=4, cap=8)
     pts = grid.asu_xyz
 
     S0 = np.zeros(n_asu, dtype=np.float64)
@@ -1533,21 +1592,36 @@ def eval_bintr_asu_and_pullback(n_asu: int, T_pin_asu, P_near_asu, psi_bintr, wa
     return B_intr, pullback_psi
 
 
-def _render_bintr_and_pullback(grid: ASUGrid, gO_bar, gH_bar, T_pin_asu, P_near_asu,
+def _render_bintr_and_pullback(grid: ASUGrid, gO_in, gH_in, T_pin_asu, P_near_asu,
                                psi_bintr, B_map: float, need_grad: bool = False, fft_workers: int = 1,
-                               warn_missing: bool = False):
-    """Render `(gO_bar, gH_bar)` with spatially varying `B_tot(x) = max(B_map, 0.65) + B_intr(x; psi_bintr)`.
+                               warn_missing: bool = False, mw: np.ndarray = None):
+    """Render per-pose `(gO_m, gH_m)` (or 1D `(gO_bar, gH_bar)`) with `B_tot^(m)(x) = max(B_map, 0.65) + B_intr^(m)(x; psi_bintr)`.
 
     Uses a 13-level Catmull-Rom log-B partition of unity (`sum_k c_k(z) === 1.000000`), conserving unit-cell
-    electrons `F000` to `< 1e-15` while allowing rigid multi-H-bond clefts to stay sharp (`B ~ 6.5 A^2`) and
-    untethered surface/channel solvent to broaden smoothly.
+    electrons `F000` to `< 1e-15` while rendering each pose `m` at its own local well width `B_tot^(m)(x)`
+    with zero extra 3D FFTs (`<= 13` FFTs total regardless of `M`).
     """
     n_asu = grid.n_asu
+    gO_arr = np.asarray(gO_in, dtype=np.float64)
+    is_2d = (gO_arr.ndim == 2)
+    if is_2d:
+        M = int(gO_arr.shape[0])
+        mw_vec = np.full(M, 1.0 / max(M, 1), dtype=np.float64) if mw is None else np.asarray(mw, dtype=np.float64)
+        mw_col = mw_vec[:, None]
+        gO_2d = gO_arr
+        gH_2d = np.asarray(gH_in, dtype=np.float64) if gH_in is not None else None
+    else:
+        M = 1
+        mw_col = np.ones((1, 1), dtype=np.float64)
+        gO_2d = gO_arr[None, :]
+        gH_2d = np.asarray(gH_in, dtype=np.float64)[None, :] if gH_in is not None else None
+
     B_intr, pb_psi = eval_bintr_asu_and_pullback(
         n_asu, T_pin_asu, P_near_asu, psi_bintr, warn_missing=warn_missing
     )
     B_map_eff = max(float(B_map), 0.65)
-    B_tot = B_map_eff + B_intr
+    B_tot_raw = B_map_eff + B_intr
+    B_tot = np.broadcast_to(B_tot_raw[None, :] if B_tot_raw.ndim == 1 else B_tot_raw, (M, n_asu))
 
     z_raw = np.log(B_tot)
     z_hi = math.log(1200.0)
@@ -1568,63 +1642,84 @@ def _render_bintr_and_pullback(grid: ASUGrid, gO_bar, gH_bar, T_pin_asu, P_near_
     k1 = i_fl
     k2 = i_fl + 1
     k3 = np.minimum(i_fl + 2, 12)
-    idx_asu = np.arange(n_asu, dtype=np.int32)
+    idx_asu = np.broadcast_to(np.arange(n_asu, dtype=np.int64)[None, :], (M, n_asu))
 
-    C_k = np.zeros((13, n_asu), dtype=np.float64)
+    mw_gO = mw_col * gO_2d
+    mw_gH = (mw_col * gH_2d) if gH_2d is not None else None
+
+    uO_flat = np.zeros(13 * n_asu, dtype=np.float64)
+    uH_flat = np.zeros(13 * n_asu, dtype=np.float64) if gH_2d is not None else None
+    flat_ks = []
     for kr, wr in ((k0, w0), (k1, w1), (k2, w2), (k3, w3)):
-        np.add.at(C_k, (kr, idx_asu), wr)
+        fidx = (kr.astype(np.int64) * n_asu + idx_asu).ravel()
+        flat_ks.append(fidx)
+        uO_flat += np.bincount(fidx, weights=(mw_gO * wr).ravel(), minlength=13 * n_asu)
+        if gH_2d is not None:
+            uH_flat += np.bincount(fidx, weights=(mw_gH * wr).ravel(), minlength=13 * n_asu)
+    uO_k = uO_flat.reshape(13, n_asu)
+    uH_k = uH_flat.reshape(13, n_asu) if gH_2d is not None else None
 
-    act_k = [k for k in range(13) if np.any(C_k[k] != 0.0)]
+    act_k = [k for k in range(13) if (np.any(uO_k[k] != 0.0) or (uH_k is not None and np.any(uH_k[k] != 0.0)))]
     F_elec = np.zeros(grid.stol2.shape, dtype=np.complex128)
     for k in act_k:
         dw_k = np.exp(-_BINTR_LEVELS[k] * grid.stol2)
-        cO_3d = grid.asu_to_full_3d(C_k[k] * gO_bar)
+        cO_3d = grid.asu_to_full_3d(uO_k[k])
         Fk = grid.f_water_0 * sp_fft.rfftn(grid.n_bulk * cO_3d, axes=(0, 1, 2), workers=fft_workers)
-        if gH_bar is not None:
-            cH_3d = grid.asu_to_full_3d(C_k[k] * gH_bar)
+        if uH_k is not None and np.any(uH_k[k] != 0.0):
+            cH_3d = grid.asu_to_full_3d(uH_k[k])
             Fk = Fk + grid.f_H_0 * sp_fft.rfftn(grid.n_bulk * cH_3d, axes=(0, 1, 2), workers=fft_workers)
         F_elec += dw_k * Fk
     rho_3d = sp_fft.irfftn(F_elec, s=grid.shape, axes=(0, 1, 2), workers=fft_workers)
+    B_ret = B_tot.copy() if is_2d else B_tot[0].copy()
 
     if not need_grad:
-        return rho_3d, B_tot, None
+        return rho_3d, B_ret, None
 
     inv_dz = 1.0 / _BINTR_DZ
     dw0 = 0.5 * inv_dz * (-3.0 * f2 + 4.0 * f - 1.0)
     dw1 = 0.5 * inv_dz * (9.0 * f2 - 10.0 * f)
     dw2 = 0.5 * inv_dz * (-9.0 * f2 + 8.0 * f + 1.0)
     dw3 = 0.5 * inv_dz * (3.0 * f2 - 2.0 * f)
-    dC_dz = np.zeros((13, n_asu), dtype=np.float64)
-    for kr, dwr in ((k0, dw0), (k1, dw1), (k2, dw2), (k3, dw3)):
-        np.add.at(dC_dz, (kr, idx_asu), dwr)
 
     def pullback_bintr(F_grho):
-        dL_dgO_bar = np.zeros(n_asu, dtype=np.float64)
-        dL_dgH_bar = np.zeros(n_asu, dtype=np.float64) if gH_bar is not None else None
-        dL_dz = np.zeros(n_asu, dtype=np.float64)
+        aO_k = np.zeros((13, n_asu), dtype=np.float64)
+        aH_k = np.zeros((13, n_asu), dtype=np.float64) if gH_2d is not None else None
         for k in act_k:
             dw_k = np.exp(-_BINTR_LEVELS[k] * grid.stol2)
             aO_3d = grid.n_bulk * sp_fft.irfftn(
                 (dw_k * grid.f_water_0) * F_grho, s=grid.shape, axes=(0, 1, 2), workers=fft_workers
             )
-            aO_asu = grid.full_3d_to_asu_grad(aO_3d)
-            dL_dgO_bar += C_k[k] * aO_asu
-            term_z = gO_bar * aO_asu
-            if gH_bar is not None:
+            aO_k[k] = grid.full_3d_to_asu_grad(aO_3d)
+            if gH_2d is not None:
                 aH_3d = grid.n_bulk * sp_fft.irfftn(
                     (dw_k * grid.f_H_0) * F_grho, s=grid.shape, axes=(0, 1, 2), workers=fft_workers
                 )
-                aH_asu = grid.full_3d_to_asu_grad(aH_3d)
-                dL_dgH_bar += C_k[k] * aH_asu
-                term_z = term_z + gH_bar * aH_asu
-            dL_dz += dC_dz[k] * term_z
+                aH_k[k] = grid.full_3d_to_asu_grad(aH_3d)
 
-        dL_dBtot = dL_dz * dz_dzraw / B_tot
-        grad_B_map = float(np.sum(dL_dBtot)) if float(B_map) >= 0.65 else 0.0
-        grad_psi = pb_psi(dL_dBtot)
-        return dL_dgO_bar, dL_dgH_bar, grad_psi, grad_B_map
+        aO_flat = aO_k.ravel()
+        aH_flat = aH_k.ravel() if aH_k is not None else None
+        dL_dgO_2d = np.zeros((M, n_asu), dtype=np.float64)
+        dL_dgH_2d = np.zeros((M, n_asu), dtype=np.float64) if gH_2d is not None else None
+        dL_dz_2d = np.zeros((M, n_asu), dtype=np.float64)
 
-    return rho_3d, B_tot, pullback_bintr
+        for fidx, wr, dwr in zip(flat_ks, (w0, w1, w2, w3), (dw0, dw1, dw2, dw3)):
+            vO = aO_flat[fidx].reshape(M, n_asu)
+            dL_dgO_2d += mw_col * wr * vO
+            dL_dz_2d += mw_gO * dwr * vO
+            if gH_2d is not None:
+                vH = aH_flat[fidx].reshape(M, n_asu)
+                dL_dgH_2d += mw_col * wr * vH
+                dL_dz_2d += mw_gH * dwr * vH
+
+        dL_dBtot_2d = dL_dz_2d * dz_dzraw / B_tot
+        grad_B_map = float(np.sum(dL_dBtot_2d)) if float(B_map) >= 0.65 else 0.0
+        dL_dBintr_in = np.sum(dL_dBtot_2d, axis=0) if B_tot_raw.ndim == 1 else dL_dBtot_2d
+        grad_psi = pb_psi(dL_dBintr_in)
+        if is_2d:
+            return dL_dgO_2d, dL_dgH_2d, grad_psi, grad_B_map
+        return dL_dgO_2d[0], (dL_dgH_2d[0] if dL_dgH_2d is not None else None), grad_psi, grad_B_map
+
+    return rho_3d, B_ret, pullback_bintr
 
 
 def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
@@ -1652,7 +1747,8 @@ def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
 
     pts = grid.asu_xyz
     bk = get_backend()
-    tree_grid = cKDTree(pts) if bk == 'python' else None
+    use_accel_pmf = (bk != 'python' and int(n_types) <= MAX_ACCEL_TYPES)
+    tree_grid = cKDTree(pts) if (not use_accel_pmf) else None
     vox_vol = float(grid.cell.volume) / float(grid.nvox)
 
     def _work_m(m):
@@ -1668,7 +1764,7 @@ def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
         SX, Si = grid.sym_expand(xyz_use, cutoff_A=R_CUT, dedup_self=True)
         if len(SX) > 0:
             St = typ_use[Si]
-            if bk != 'python':
+            if use_accel_pmf:
                 po_m, ph_m, sh_m = accel_eval_pmf_tensors(grid, SX, St, int(n_types), bool(include_hpol), bk)
                 Phi_O[m] = po_m
                 if include_hpol:
@@ -1768,18 +1864,12 @@ def build_asu_features(grid: ASUGrid, members, n_types=None, include_hpol=True,
     if not return_extra and not include_tet_oz and not include_epol and not need_cp:
         return Phi_O, Phi_H, steric_H
 
-    mw = np.asarray(member_weights if member_weights is not None else np.full(M, 1.0 / max(M, 1)), dtype=np.float64)
-    mw = mw / mw.sum()
-    F_hbsol = np.fft.rfftn(grid.asu_to_full_3d(mw @ sol_hb_m), axes=(0, 1, 2)) if include_tet_oz else None
-    T_pin_asu, P_near_asu = (
-        _reduce_pin_and_near_asu(tpin_m, pnear_m, gcore_m, mw) if include_bintr else (None, None)
-    )
     extra = {
-        'F_hbsol': F_hbsol,
+        'F_hbsol': sol_hb_m if include_tet_oz else None,
         'E_feats': E_feats,
         'Cage_feats': Cage_feats,
-        'T_pin_asu': T_pin_asu,
-        'P_near_asu': P_near_asu,
+        'T_pin_asu': tpin_m if include_bintr else None,
+        'P_near_asu': pnear_m if include_bintr else None,
     }
     return Phi_O, Phi_H, steric_H, extra
 
@@ -2081,31 +2171,54 @@ def _repulsive_open_indicator(U_arr):
     return expit((_COND_C0 - psi_rep) / _COND_W0)
 
 
-def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, logit_alpha,
-                              v_oz, w_tet, F_hbsol, need_grad: bool = False, fft_workers: int = 1):
-    """Shared multi-step OZ + tetrahedral 3-body closure + zero-bulk-offset + Rosenfeld 0D cavity cap."""
-    bk = get_backend()
-    if bk != 'python':
-        return accel_oz_pauli_forward(
-            spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hbsol, need_grad, fft_workers, bk
+def _extract_pose_fhbs_batch(grid: ASUGrid, F_hbsol, m_indices, need_rhosol: bool, fft_workers: int):
+    """Resolve per-pose `(F_hbs_batch, rho_sol_batch)` for pose indices `m_indices` from ASU `sol_hb_m` or complex `F_hbsol`."""
+    B = len(m_indices)
+    cplx_shape = (grid.shape[0], grid.shape[1], grid.shape[2] // 2 + 1)
+    if F_hbsol is None:
+        return np.zeros((B,) + cplx_shape, dtype=np.complex128), None
+    arr = np.asarray(F_hbsol)
+    if np.iscomplexobj(arr):
+        if arr.ndim == 4:
+            F_b = np.ascontiguousarray(arr[m_indices], dtype=np.complex128)
+        else:
+            F_b = np.broadcast_to(np.asarray(arr, dtype=np.complex128)[None, ...], (B,) + cplx_shape).copy()
+        rho_b = (
+            sp_fft.irfftn(F_b, s=grid.shape, axes=(1, 2, 3), workers=fft_workers)
+            if need_rhosol else None
         )
-    n_asu = grid.n_asu
+        return F_b, rho_b
+    # Real ASU array: (M, n_asu) or (n_asu,)
+    if arr.ndim == 2:
+        sub_asu = np.asarray(arr[m_indices], dtype=np.float64)
+    else:
+        sub_asu = np.broadcast_to(np.asarray(arr, dtype=np.float64)[None, :], (B, grid.n_asu))
+    rho_b = np.stack([grid.asu_to_full_3d(sub_asu[b]) for b in range(B)], axis=0)
+    F_b = sp_fft.rfftn(rho_b, axes=(1, 2, 3), workers=fft_workers)
+    return F_b, (rho_b if need_rhosol else None)
+
+
+def _oz_pauli_batch_fwd_python(spec: WaterFieldSpec, grid: ASUGrid, U_batch: np.ndarray,
+                               logit_alpha, v_oz, w_tet, F_hbsol, m_indices,
+                               need_grad: bool, fft_workers: int):
+    """Exact pose-pure multi-step OZ + TetOZ + Pauli forward pass on a batch of `B` poses (zero cross-pose mixing)."""
+    B, n_asu = U_batch.shape
     alpha = float(expit(logit_alpha)) if spec.use_langmuir else 0.0
     z0 = float(logit_alpha) if spec.use_langmuir else 0.0
 
     use_cond = bool(getattr(spec, 'use_cond_oz', False))
     if use_cond:
-        s_open = _repulsive_open_indicator(U_sol)
-        f_open = (mw @ s_open) / _COND_SIG_REF
-        f_eff = 0.15 + 0.85 * f_open
+        s_open = _repulsive_open_indicator(U_batch)
+        f_eff = 0.15 + 0.85 * (s_open / _COND_SIG_REF)
     else:
         s_open = None
         f_eff = None
 
-    g0_m = _activate_g_from_U(U_sol, spec.use_langmuir, z0, alpha)
-    g_cur_bar = mw @ g0_m
+    g0_b = _activate_g_from_U(U_batch, spec.use_langmuir, z0, alpha)
+    g_cur = g0_b
 
     step_tape = []
+    F_hbs_b = rho_sol_b = None
     if spec.use_oz:
         K_steps = max(1, int(spec.n_oz_steps))
         eta = 1.0 if K_steps == 1 else OZ_DAMP
@@ -2116,47 +2229,40 @@ def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, lo
             w_frust, w_tcoop, w_nc, raw_bsol = [float(x) for x in w_tet]
             beta_sol = float(softplus(raw_bsol, beta=1.0))
             tk = grid.get_tet_kernels()
-            F_hbs = F_hbsol if F_hbsol is not None else np.zeros(tk.K0.shape, dtype=np.complex128)
+            F_hbs_b, rho_sol_b = _extract_pose_fhbs_batch(grid, F_hbsol, m_indices, need_grad, fft_workers)
         else:
             w_frust = w_tcoop = w_nc = beta_sol = 0.0
             tk = None
-            F_hbs = None
 
         c_bulk = 0.0
         if spec.zero_bulk_offset:
             c_bulk = xi_bulk * float(np.dot(v_oz, grid.oz_dc[:spec.n_oz]))
             if spec.use_tet_oz:
-                c_bulk += (
-                    w_frust * tk.A_frust_0
-                    + w_tcoop * tk.T_coop_0
-                    + w_nc * tk.sat_nc_0
-                )
+                c_bulk += w_frust * tk.A_frust_0 + w_tcoop * tk.T_coop_0 + w_nc * tk.sat_nc_0
 
-        dU_cum = np.zeros(n_asu, dtype=np.float64)
-        g_m_cur = g0_m
+        dU_cum = np.zeros((B, n_asu), dtype=np.float64)
+        W_hat = np.tensordot(v_oz, grid.oz_kernels[:spec.n_oz], axes=(0, 0))
         for _s in range(K_steps):
-            g_in_bar = g_cur_bar
+            g_in = g_cur
             if use_cond:
-                xi_asu = f_eff * softplus((g_in_bar / f_eff) - 1.0, beta=4.0)
+                xi_asu = f_eff * softplus((g_in / f_eff) - 1.0, beta=4.0)
             else:
-                xi_asu = softplus(g_in_bar - 1.0, beta=4.0)
-            xi_3d = grid.asu_to_full_3d(xi_asu)
-            F_xi = sp_fft.rfftn(xi_3d, axes=(0, 1, 2), workers=fft_workers)
-
-            psi_xi_3d = sp_fft.irfftn(
-                grid.oz_kernels[:spec.n_oz] * F_xi[None, ...], s=grid.shape, axes=(1, 2, 3), workers=fft_workers
+                xi_asu = softplus(g_in - 1.0, beta=4.0)
+            xi_3d = np.stack([grid.asu_to_full_3d(xi_asu[b]) for b in range(B)], axis=0)
+            F_xi = sp_fft.rfftn(xi_3d, axes=(1, 2, 3), workers=fft_workers)
+            dU_step_3d = sp_fft.irfftn(
+                W_hat[None, ...] * F_xi, s=grid.shape, axes=(1, 2, 3), workers=fft_workers
             )
-            dU_step_3d = np.tensordot(v_oz, psi_xi_3d, axes=(0, 0))
 
             tet_cache = None
             if spec.use_tet_oz:
-                F_hb = beta_sol * F_hbs + vox_mol * F_xi
-                Nc = sp_fft.irfftn(tk.K0 * F_hb, s=grid.shape, axes=(0, 1, 2), workers=fft_workers)
-                J1 = sp_fft.irfftn(tk.K1 * F_hb[None, ...], s=grid.shape, axes=(1, 2, 3), workers=fft_workers)
-                Q2 = sp_fft.irfftn(tk.K2 * F_hb[None, ...], s=grid.shape, axes=(1, 2, 3), workers=fft_workers)
+                F_hb = beta_sol * F_hbs_b + vox_mol * F_xi
+                Nc = sp_fft.irfftn(tk.K0[None, ...] * F_hb, s=grid.shape, axes=(1, 2, 3), workers=fft_workers)
+                J1 = sp_fft.irfftn(tk.K1[None, ...] * F_hb[:, None, ...], s=grid.shape, axes=(2, 3, 4), workers=fft_workers)
+                Q2 = sp_fft.irfftn(tk.K2[None, ...] * F_hb[:, None, ...], s=grid.shape, axes=(2, 3, 4), workers=fft_workers)
 
-                j1_sq = np.sum(J1 * J1, axis=0)
-                q2_sq = np.sum(Q2 * Q2, axis=0)
+                j1_sq = np.sum(J1 * J1, axis=1)
+                q2_sq = np.sum(Q2 * Q2, axis=1)
                 num_f = q2_sq + (2.0 / 3.0) * j1_sq
                 den_f = 1.0 + Nc * Nc
                 A_frust = num_f / den_f
@@ -2174,90 +2280,75 @@ def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, lo
             if spec.zero_bulk_offset:
                 dU_step_3d = dU_step_3d - c_bulk
 
-            dU_step_asu = grid.full_3d_to_asu_mean(dU_step_3d)
+            dU_step_asu = np.stack([grid.full_3d_to_asu_mean(dU_step_3d[b]) for b in range(B)], axis=0)
             dU_cum_next = (1.0 - eta) * dU_cum + eta * dU_step_asu
-            U_tot_next = U_sol + dU_cum_next[None, :]
-            g_m_next = _activate_g_from_U(U_tot_next, spec.use_langmuir, z0, alpha)
-            g_next_bar = mw @ g_m_next
+            U_tot_next = U_batch + dU_cum_next
+            g_next = _activate_g_from_U(U_tot_next, spec.use_langmuir, z0, alpha)
 
             if need_grad:
-                step_tape.append((g_in_bar, psi_xi_3d, tet_cache, U_tot_next, g_m_next))
+                step_tape.append((g_in, F_xi, tet_cache, U_tot_next, g_next))
 
             dU_cum = dU_cum_next
-            g_m_cur = g_m_next
-            g_cur_bar = g_next_bar
+            g_cur = g_next
 
-        g_raw_m = g_m_cur
-        g_raw_bar = g_cur_bar
-    else:
-        g_raw_m = g0_m
-        g_raw_bar = g_cur_bar
-
+    g_raw = g_cur
     cav_cache = None
     if spec.use_pauli_cap:
         K_cav, K_cav_conj, n_cav_bulk = grid.get_cavity_kernel()
         vox_mol = (float(grid.cell.volume) / float(grid.nvox)) * float(grid.n_bulk)
-        g_cav_in = (g_raw_bar / f_eff) if use_cond else g_raw_bar
+        g_cav_in = (g_raw / f_eff) if use_cond else g_raw
+        cav_3d_in = np.stack([vox_mol * grid.asu_to_full_3d(g_cav_in[b]) for b in range(B)], axis=0)
         n_cav_3d = sp_fft.irfftn(
-            K_cav * sp_fft.rfftn(vox_mol * grid.asu_to_full_3d(g_cav_in), axes=(0, 1, 2), workers=fft_workers),
-            s=grid.shape, axes=(0, 1, 2), workers=fft_workers,
+            K_cav[None, ...] * sp_fft.rfftn(cav_3d_in, axes=(1, 2, 3), workers=fft_workers),
+            s=grid.shape, axes=(1, 2, 3), workers=fft_workers,
         )
-        n_cav_asu = grid.full_3d_to_asu_mean(n_cav_3d)
+        n_cav_asu = np.stack([grid.full_3d_to_asu_mean(n_cav_3d[b]) for b in range(B)], axis=0)
         c_cap_0 = float(softplus(n_cav_bulk - N_CAV_MAX, beta=BETA_CAV))
         D_cav = 1.0 + softplus(n_cav_asu - N_CAV_MAX, beta=BETA_CAV) - c_cap_0
         inv_D = 1.0 / D_cav
-        gO_m = g_raw_m * inv_D[None, :]
-        gO_bar = g_raw_bar * inv_D
+        gO_b = g_raw * inv_D
         if need_grad:
-            cav_cache = (g_raw_m, n_cav_asu, inv_D, K_cav_conj, vox_mol)
+            cav_cache = (g_raw, n_cav_asu, inv_D, K_cav_conj, vox_mol)
     else:
-        gO_m = g_raw_m
-        gO_bar = g_raw_bar
+        gO_b = g_raw
 
-    cond_cache = (s_open, f_eff, g_raw_bar) if (need_grad and use_cond) else None
-    tape = (g0_m, alpha, step_tape, cav_cache, F_hbsol, cond_cache) if need_grad else None
-    return gO_m, gO_bar, tape
+    cond_cache = (s_open, f_eff, g_raw) if (need_grad and use_cond) else None
+    batch_tape = (g0_b, alpha, step_tape, cav_cache, rho_sol_b, cond_cache) if need_grad else None
+    return gO_b, batch_tape
 
 
-def _pullback_oz_and_pauli_to_Usol(spec: WaterFieldSpec, grid: ASUGrid, mw: np.ndarray,
-                                   U_sol: np.ndarray, v_oz, w_tet, tape, dL_dgO_m: np.ndarray, w_fft: int = 1):
-    """Exact reverse-mode pullback of `_run_oz_and_pauli_forward` returning `(dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet)`."""
-    bk = get_backend()
-    if bk != 'python':
-        return accel_oz_pauli_backward(spec, grid, mw, U_sol, v_oz, w_tet, tape, dL_dgO_m, w_fft, bk)
-    if len(tape) == 6:
-        g0_m, alpha, step_tape, cav_cache, F_hbs, cond_cache = tape
-    else:
-        g0_m, alpha, step_tape, cav_cache, F_hbs = tape
-        cond_cache = None
+def _oz_pauli_batch_bwd_python(spec: WaterFieldSpec, grid: ASUGrid, U_batch: np.ndarray,
+                               v_oz, w_tet, batch_tape, dL_dgO_b: np.ndarray, w_fft: int):
+    """Exact reverse-mode pullback of `_oz_pauli_batch_fwd_python` for `B` poses."""
+    g0_b, alpha, step_tape, cav_cache, rho_sol_b, cond_cache = batch_tape
+    B, n_asu = U_batch.shape
     use_cond = (cond_cache is not None)
     if use_cond:
-        s_open, f_eff, g_raw_bar_c = cond_cache
-        dL_df_eff = np.zeros(grid.n_asu, dtype=np.float64)
+        s_open, f_eff, g_raw_c = cond_cache
+        dL_df_eff = np.zeros((B, n_asu), dtype=np.float64)
     else:
-        s_open = f_eff = g_raw_bar_c = dL_df_eff = None
+        s_open = f_eff = g_raw_c = dL_df_eff = None
 
-    n_asu = grid.n_asu
-    dL_dg_cur = np.asarray(dL_dgO_m, dtype=np.float64)
+    dL_dg_cur = np.asarray(dL_dgO_b, dtype=np.float64)
     if spec.use_pauli_cap and cav_cache is not None:
-        g_raw_m, n_cav_asu, inv_D, K_cav_conj, vox_mol_c = cav_cache
-        dL_dgraw_m = dL_dg_cur * inv_D[None, :]
-        dL_dDcav = -np.sum(dL_dg_cur * g_raw_m, axis=0) * (inv_D * inv_D)
+        g_raw, n_cav_asu, inv_D, K_cav_conj, vox_mol_c = cav_cache
+        dL_dgraw = dL_dg_cur * inv_D
+        dL_dDcav = -(dL_dg_cur * g_raw) * (inv_D * inv_D)
         dL_dncav_asu = dL_dDcav * expit(BETA_CAV * (n_cav_asu - N_CAV_MAX))
-        dL_dncav_3d = grid.asu_to_full_3d(dL_dncav_asu / grid.orbit_mult)
+        dL_dncav_3d = np.stack([grid.asu_to_full_3d(dL_dncav_asu[b] / grid.orbit_mult) for b in range(B)], axis=0)
         dL_dgraw_3d = vox_mol_c * sp_fft.irfftn(
-            K_cav_conj * sp_fft.rfftn(dL_dncav_3d, axes=(0, 1, 2), workers=w_fft),
-            s=grid.shape, axes=(0, 1, 2), workers=w_fft,
+            K_cav_conj[None, ...] * sp_fft.rfftn(dL_dncav_3d, axes=(1, 2, 3), workers=w_fft),
+            s=grid.shape, axes=(1, 2, 3), workers=w_fft,
         )
-        dL_dgcav_bar = grid.full_3d_to_asu_grad(dL_dgraw_3d)
+        dL_dgcav = np.stack([grid.full_3d_to_asu_grad(dL_dgraw_3d[b]) for b in range(B)], axis=0)
         if use_cond:
-            dL_dgraw_bar = dL_dgcav_bar / f_eff
-            dL_df_eff += -dL_dgcav_bar * (g_raw_bar_c / (f_eff * f_eff))
+            dL_dgraw_add = dL_dgcav / f_eff
+            dL_df_eff += -dL_dgcav * (g_raw_c / (f_eff * f_eff))
         else:
-            dL_dgraw_bar = dL_dgcav_bar
-        dL_dg_cur = dL_dgraw_m + np.outer(mw, dL_dgraw_bar)
+            dL_dgraw_add = dL_dgcav
+        dL_dg_cur = dL_dgraw + dL_dgraw_add
 
-    dL_dUsol = np.zeros_like(U_sol, dtype=np.float64)
+    dL_dUsol = np.zeros_like(U_batch, dtype=np.float64)
     grad_logit_alpha = 0.0
     grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
     grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
@@ -2273,38 +2364,41 @@ def _pullback_oz_and_pauli_to_Usol(spec: WaterFieldSpec, grid: ASUGrid, mw: np.n
             w_frust, w_tcoop, w_nc, raw_bsol = [float(x) for x in w_tet]
             dsig_bsol = float(expit(raw_bsol))
             tk = grid.get_tet_kernels()
-            rho_sol_3d = (
-                sp_fft.irfftn(F_hbs, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-                if F_hbs is not None else None
-            )
         else:
             w_frust = w_tcoop = w_nc = dsig_bsol = 0.0
             tk = None
-            rho_sol_3d = None
 
-        dL_ddU_cum_next = np.zeros(n_asu, dtype=np.float64)
+        n2_g = int(grid.shape[2])
+        w_rfft = np.full(n2_g // 2 + 1, 2.0 / float(grid.nvox), dtype=np.float64)
+        w_rfft[0] = 1.0 / float(grid.nvox)
+        if n2_g % 2 == 0:
+            w_rfft[-1] = 1.0 / float(grid.nvox)
+
+        dL_ddU_cum_next = np.zeros((B, n_asu), dtype=np.float64)
         for s in range(K_steps - 1, -1, -1):
-            g_in_bar, psi_xi_3d, tet_cache, U_tot_s, g_m_s = step_tape[s]
+            g_in, F_xi, tet_cache, U_tot_s, g_m_s = step_tape[s]
             dg_dU, dg_dz = _dg_dU_and_dz0(g_m_s, U_tot_s, spec.use_langmuir, alpha)
             dL_dUtot_s = dL_dg_cur * dg_dU
             if spec.use_langmuir:
                 grad_logit_alpha += float(np.sum(dL_dg_cur * dg_dz))
             dL_dUsol += dL_dUtot_s
 
-            dL_ddU_cum_s = dL_ddU_cum_next + np.sum(dL_dUtot_s, axis=0)
+            dL_ddU_cum_s = dL_ddU_cum_next + dL_dUtot_s
             dL_ddU_step_asu = eta * dL_ddU_cum_s
             dL_ddU_cum_prev = (1.0 - eta) * dL_ddU_cum_s
 
-            G3 = grid.asu_to_full_3d(dL_ddU_step_asu / grid.orbit_mult)
+            G3 = np.stack([grid.asu_to_full_3d(dL_ddU_step_asu[b] / grid.orbit_mult) for b in range(B)], axis=0)
             sum_G3 = float(np.sum(G3)) if spec.zero_bulk_offset else 0.0
 
-            for q in range(spec.n_oz):
-                grad_voz[q] += float(np.sum(G3 * psi_xi_3d[q]))
-                if spec.zero_bulk_offset:
-                    grad_voz[q] -= sum_G3 * xi_bulk * float(grid.oz_dc[q])
+            F_G3 = sp_fft.rfftn(G3, axes=(1, 2, 3), workers=w_fft)
+            re_prod = np.sum(F_G3.real * F_xi.real + F_G3.imag * F_xi.imag, axis=0)
+            grad_voz += np.tensordot(
+                grid.oz_kernels[:spec.n_oz], re_prod * w_rfft[None, None, :], axes=((1, 2, 3), (0, 1, 2))
+            )
+            if spec.zero_bulk_offset:
+                grad_voz -= sum_G3 * xi_bulk * grid.oz_dc[:spec.n_oz]
 
-            F_G3 = sp_fft.rfftn(G3, axes=(0, 1, 2), workers=w_fft)
-            dL_dxi_3d = sp_fft.irfftn(W_hat * F_G3, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+            dL_dxi_3d = sp_fft.irfftn(W_hat[None, ...] * F_G3, s=grid.shape, axes=(1, 2, 3), workers=w_fft)
 
             if spec.use_tet_oz:
                 Nc, J1, Q2, den_f, A_frust, den_c, sat_nc, exp_af, T_coop = tet_cache
@@ -2319,44 +2413,168 @@ def _pullback_oz_and_pauli_to_Usol(spec: WaterFieldSpec, grid: ASUGrid, mw: np.n
                 dsat_dNc = (2.0 * Nc) / (den_c * den_c)
                 dG_dNc = dG_dsat * dsat_dNc - dG_dA * (2.0 * Nc * A_frust * inv_denf)
 
-                F_adj_hb = tk.K0_conj * sp_fft.rfftn(dG_dNc, axes=(0, 1, 2), workers=w_fft)
-                dG_dJ1 = (4.0 / 3.0) * dG_dnum[None, ...] * J1
+                F_adj_hb = tk.K0_conj[None, ...] * sp_fft.rfftn(dG_dNc, axes=(1, 2, 3), workers=w_fft)
+                dG_dJ1 = (4.0 / 3.0) * dG_dnum[:, None, ...] * J1
                 F_adj_hb = F_adj_hb + np.sum(
-                    tk.K1_conj * sp_fft.rfftn(dG_dJ1, axes=(1, 2, 3), workers=w_fft), axis=0
+                    tk.K1_conj[None, ...] * sp_fft.rfftn(dG_dJ1, axes=(2, 3, 4), workers=w_fft), axis=1
                 )
-                dG_dQ2 = 2.0 * dG_dnum[None, ...] * Q2
+                dG_dQ2 = 2.0 * dG_dnum[:, None, ...] * Q2
                 F_adj_hb = F_adj_hb + np.sum(
-                    tk.K2_conj * sp_fft.rfftn(dG_dQ2, axes=(1, 2, 3), workers=w_fft), axis=0
+                    tk.K2_conj[None, ...] * sp_fft.rfftn(dG_dQ2, axes=(2, 3, 4), workers=w_fft), axis=1
                 )
 
-                dL_drho_hb_3d = sp_fft.irfftn(F_adj_hb, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+                dL_drho_hb_3d = sp_fft.irfftn(F_adj_hb, s=grid.shape, axes=(1, 2, 3), workers=w_fft)
                 dL_dxi_3d = dL_dxi_3d + vox_mol * dL_drho_hb_3d
-                if rho_sol_3d is not None:
-                    grad_wtet[3] += dsig_bsol * float(np.sum(dL_drho_hb_3d * rho_sol_3d))
+                if rho_sol_b is not None:
+                    grad_wtet[3] += dsig_bsol * float(np.sum(dL_drho_hb_3d * rho_sol_b))
 
-            dL_dxi_asu = grid.full_3d_to_asu_grad(dL_dxi_3d)
+            dL_dxi_asu = np.stack([grid.full_3d_to_asu_grad(dL_dxi_3d[b]) for b in range(B)], axis=0)
             if use_cond:
-                g_cond_s = g_in_bar / f_eff
+                g_cond_s = g_in / f_eff
                 sig4 = expit(4.0 * (g_cond_s - 1.0))
                 sp_s = softplus(g_cond_s - 1.0, beta=4.0)
-                dL_dg_in_bar = dL_dxi_asu * sig4
+                dL_dg_cur = dL_dxi_asu * sig4
                 dL_df_eff += dL_dxi_asu * (sp_s - sig4 * g_cond_s)
             else:
-                dL_dg_in_bar = dL_dxi_asu * expit(4.0 * (g_in_bar - 1.0))
-            dL_dg_cur = np.outer(mw, dL_dg_in_bar)
+                dL_dg_cur = dL_dxi_asu * expit(4.0 * (g_in - 1.0))
             dL_ddU_cum_next = dL_ddU_cum_prev
 
-    dg0_dU, dg0_dz = _dg_dU_and_dz0(g0_m, U_sol, spec.use_langmuir, alpha)
+    dg0_dU, dg0_dz = _dg_dU_and_dz0(g0_b, U_batch, spec.use_langmuir, alpha)
     dL_dUsol += dL_dg_cur * dg0_dU
     if spec.use_langmuir:
         grad_logit_alpha += float(np.sum(dL_dg_cur * dg0_dz))
 
     if use_cond:
-        u_pos = np.maximum(U_sol, 0.0)
+        u_pos = np.maximum(U_batch, 0.0)
         u2 = u_pos * u_pos
         dpsi_dU = u_pos * (u2 + 2.0) / ((u2 + 1.0) * np.sqrt(u2 + 1.0))
         gamma_f = 0.85 / (_COND_SIG_REF * _COND_W0)
-        dL_dUsol += (-gamma_f * dL_df_eff)[None, :] * (mw[:, None] * s_open * (1.0 - s_open) * dpsi_dU)
+        dL_dUsol += (-gamma_f * dL_df_eff) * (s_open * (1.0 - s_open) * dpsi_dU)
+
+    return dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet
+
+
+def _dedup_pose_groups(U_sol: np.ndarray, F_hbsol, use_tet: bool):
+    """Find exact duplicate poses (`0.0` ULP identical `U_sol[m]` and `F_hbsol[m]`) to avoid redundant FFTs."""
+    M = int(U_sol.shape[0])
+    if M <= 1:
+        return [0], [[0]]
+    fh_arr = np.asarray(F_hbsol) if (use_tet and F_hbsol is not None) else None
+    per_pose_fh = (fh_arr is not None and ((np.iscomplexobj(fh_arr) and fh_arr.ndim == 4) or (not np.iscomplexobj(fh_arr) and fh_arr.ndim == 2)))
+
+    reps = []
+    groups = []
+    buckets = {}
+    for m in range(M):
+        um = U_sol[m]
+        sig = (float(um[0]), float(um[len(um) // 2]), float(um[-1]), round(float(np.sum(um)), 6))
+        if per_pose_fh:
+            fm = fh_arr[m].ravel()
+            sig = sig + (float(np.real(fm[0])), float(np.real(fm[-1])), round(float(np.real(np.sum(fm))), 6))
+        matched = False
+        for g_idx in buckets.get(sig, ()):
+            r = reps[g_idx]
+            if np.array_equal(um, U_sol[r]) and (not per_pose_fh or np.array_equal(fh_arr[m], fh_arr[r])):
+                groups[g_idx].append(m)
+                matched = True
+                break
+        if not matched:
+            g_idx = len(reps)
+            reps.append(m)
+            groups.append([m])
+            buckets.setdefault(sig, []).append(g_idx)
+    return reps, groups
+
+
+def _run_oz_and_pauli_forward(spec: WaterFieldSpec, grid: ASUGrid, U_sol, mw, logit_alpha,
+                              v_oz, w_tet, F_hbsol, need_grad: bool = False, fft_workers: int = 1):
+    """Pose-pure multi-step OZ + tetrahedral 3-body closure + zero-bulk-offset + Rosenfeld 0D cavity cap.
+
+    Evaluates each pose `m` independently (`Ensemble({M_m, w_m}) === sum_m w_m SinglePose(M_m)` to `< 1e-15`),
+    eliminating ghost cross-conformer OZ repulsion, Pauli suppression, and TetOZ dilution.
+    """
+    bk = get_backend()
+    if bk != 'python':
+        return accel_oz_pauli_forward(
+            spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hbsol, need_grad, fft_workers, bk
+        )
+
+    U_arr = np.asarray(U_sol, dtype=np.float64)
+    mw_arr = np.asarray(mw, dtype=np.float64)
+    M, n_asu = U_arr.shape
+    has_tet = bool(spec.use_oz and spec.use_tet_oz)
+    chunk = 4 if has_tet else 8
+    direct_cap = 4 if has_tet else 32
+
+    if not need_grad:
+        reps, groups = _dedup_pose_groups(U_arr, F_hbsol, has_tet)
+        gO_m = np.empty((M, n_asu), dtype=np.float64)
+        for i0 in range(0, len(reps), chunk):
+            sub_reps = np.asarray(reps[i0:i0 + chunk], dtype=np.intp)
+            gO_sub, _ = _oz_pauli_batch_fwd_python(
+                spec, grid, U_arr[sub_reps], logit_alpha, v_oz, w_tet, F_hbsol, sub_reps,
+                need_grad=False, fft_workers=fft_workers,
+            )
+            for loc_i, g_idx in enumerate(range(i0, i0 + len(sub_reps))):
+                for m_dst in groups[g_idx]:
+                    gO_m[m_dst] = gO_sub[loc_i]
+        return gO_m, mw_arr @ gO_m, None
+
+    if M <= direct_cap:
+        idx_all = np.arange(M, dtype=np.intp)
+        gO_m, btape = _oz_pauli_batch_fwd_python(
+            spec, grid, U_arr, logit_alpha, v_oz, w_tet, F_hbsol, idx_all,
+            need_grad=True, fft_workers=fft_workers,
+        )
+        return gO_m, mw_arr @ gO_m, ('py_direct', btape)
+
+    # Exact chunked gradient checkpointing for M > 4 (bounds peak 3D FFT RAM regardless of M)
+    gO_m = np.empty((M, n_asu), dtype=np.float64)
+    for m0 in range(0, M, chunk):
+        m1 = min(m0 + chunk, M)
+        idx_c = np.arange(m0, m1, dtype=np.intp)
+        gO_m[m0:m1], _ = _oz_pauli_batch_fwd_python(
+            spec, grid, U_arr[m0:m1], logit_alpha, v_oz, w_tet, F_hbsol, idx_c,
+            need_grad=False, fft_workers=fft_workers,
+        )
+    return gO_m, mw_arr @ gO_m, ('py_ckpt', logit_alpha, F_hbsol, chunk)
+
+
+def _pullback_oz_and_pauli_to_Usol(spec: WaterFieldSpec, grid: ASUGrid, mw: np.ndarray,
+                                   U_sol: np.ndarray, v_oz, w_tet, tape, dL_dgO_m: np.ndarray, w_fft: int = 1):
+    """Exact reverse-mode pullback of pose-pure `_run_oz_and_pauli_forward`."""
+    bk = get_backend()
+    if bk != 'python' and not (isinstance(tape, tuple) and len(tape) >= 2 and str(tape[0]).startswith('py_')):
+        return accel_oz_pauli_backward(spec, grid, mw, U_sol, v_oz, w_tet, tape, dL_dgO_m, w_fft, bk)
+
+    U_arr = np.asarray(U_sol, dtype=np.float64)
+    dg_arr = np.asarray(dL_dgO_m, dtype=np.float64)
+    M = int(U_arr.shape[0])
+
+    if isinstance(tape, tuple) and tape[0] == 'py_direct':
+        return _oz_pauli_batch_bwd_python(spec, grid, U_arr, v_oz, w_tet, tape[1], dg_arr, w_fft)
+
+    _, logit_alpha, F_hbsol, chunk = tape
+    dL_dUsol = np.empty_like(U_arr, dtype=np.float64)
+    grad_logit_alpha = 0.0
+    grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
+    grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
+
+    for m0 in range(0, M, chunk):
+        m1 = min(m0 + chunk, M)
+        idx_c = np.arange(m0, m1, dtype=np.intp)
+        _, btape = _oz_pauli_batch_fwd_python(
+            spec, grid, U_arr[m0:m1], logit_alpha, v_oz, w_tet, F_hbsol, idx_c,
+            need_grad=True, fft_workers=w_fft,
+        )
+        du_c, ga_c, gv_c, gw_c = _oz_pauli_batch_bwd_python(
+            spec, grid, U_arr[m0:m1], v_oz, w_tet, btape, dg_arr[m0:m1], w_fft
+        )
+        dL_dUsol[m0:m1] = du_c
+        grad_logit_alpha += ga_c
+        grad_voz += gv_c
+        if grad_wtet is not None and gw_c is not None:
+            grad_wtet += gw_c
 
     return dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet
 
@@ -2369,7 +2587,7 @@ def compute_pmf_density_with_pullback(spec: WaterFieldSpec, ds, theta, ds_index=
     M = ds.M
     n_asu = grid.n_asu
     mw = ds.mw
-    w_fft = max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+    w_fft = parse_omp_threads(default=4, cap=8)
 
     if getattr(ds, 'Phi_O_flat', None) is not None:
         PhiO = ds.Phi_O_flat if ds.Phi_O_flat.shape[1] == spec.n_pmf else ds.Phi_O_flat[:, :spec.n_pmf]
@@ -2494,16 +2712,17 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
     mw = np.asarray(member_weights, dtype=np.float64)
     mw = mw / mw.sum()
     two_type = (spec.n_types == 2)
-    w_fft = max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+    w_fft = parse_omp_threads(default=4, cap=8)
 
     W_pmf_pad = np.zeros((spec.n_types, N_KNOTS + 3), dtype=np.float64)
     W_pmf_pad[:, :N_KNOTS] = w_pmf.reshape(spec.n_types, N_KNOTS)
 
     include_hpol = bool(spec.use_hpol and w_hpol is not None)
+    need_per_m_h = bool(return_per_member or (spec.use_blur and spec.use_bintr and psi_bintr is not None))
     if include_hpol:
         W_h_pad = np.zeros((len(ACCEPTOR_TYPES), N_HKNOTS + 3), dtype=np.float64)
         W_h_pad[:, :N_HKNOTS] = w_hpol.reshape(len(ACCEPTOR_TYPES), N_HKNOTS)
-        gH_m = np.zeros((M, n_asu), dtype=np.float64) if return_per_member else None
+        gH_m = np.zeros((M, n_asu), dtype=np.float64) if need_per_m_h else None
         gH_bar = np.zeros(n_asu, dtype=np.float64)
     else:
         W_h_pad = None
@@ -2514,7 +2733,8 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
     need_cp = bool(spec.use_cage or spec.use_bintr or return_aux)
     pts = grid.asu_xyz
     bk = get_backend()
-    tree_grid = cKDTree(pts) if bk == 'python' else None
+    use_accel_pmf = (bk != 'python' and int(spec.n_types) <= MAX_ACCEL_TYPES)
+    tree_grid = cKDTree(pts) if (not use_accel_pmf) else None
     vox_vol = float(grid.cell.volume) / float(grid.nvox)
 
     def _eval_atom_subset(xyz_sub, typ_sub, q_sub=None, d_sub=None):
@@ -2541,7 +2761,7 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
         SX, Si = grid.sym_expand(xyz_use, cutoff_A=R_CUT, dedup_self=True)
         if len(SX) > 0:
             St = typ_use[Si]
-            if bk != 'python':
+            if use_accel_pmf:
                 u_vec, lst_vec, rh_vec = accel_eval_pmf_direct(
                     grid, SX, St, int(spec.n_types), include_hpol, W_pmf_pad, W_h_pad, bk
                 )
@@ -2642,7 +2862,7 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
         )
 
     U_sol = np.empty((M, n_asu), dtype=np.float64)
-    sol_hb_asu = hb_com.copy() if spec.use_tet_oz else None
+    sol_hb_m = np.empty((M, n_asu), dtype=np.float64) if spec.use_tet_oz else None
     tpin_m = np.zeros((M, n_asu), dtype=np.float64) if need_cp else None
     pnear_m = np.zeros((M, n_asu), dtype=np.float64) if need_cp else None
     gcore_m = np.ones((M, n_asu), dtype=np.float64) if need_cp else None
@@ -2669,28 +2889,27 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
             pnear_m[m] = pn_m
             gcore_m[m] = gc_m
         if spec.use_tet_oz:
-            sol_hb_asu += mw[m] * hb_d
+            sol_hb_m[m] = hb_com + hb_d
         if include_hpol:
             hm = np.exp(lst_com + lst_d) * np.tanh(rh_com + rh_d)
-            if return_per_member:
+            if need_per_m_h:
                 gH_m[m] = hm
             gH_bar += mw[m] * hm
 
-    T_pin_asu, P_near_asu = (
-        _reduce_pin_and_near_asu(tpin_m, pnear_m, gcore_m, mw) if need_cp else (None, None)
-    )
-    F_hbsol = sp_fft.rfftn(grid.asu_to_full_3d(sol_hb_asu), axes=(0, 1, 2), workers=w_fft) if spec.use_tet_oz else None
     gO_m, gO_bar, _ = _run_oz_and_pauli_forward(
-        spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hbsol, need_grad=False, fft_workers=w_fft
+        spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, sol_hb_m, need_grad=False, fft_workers=w_fft
     )
 
+    B_tot_m = None
     B_tot_asu = None
     rho_3d = None
     if spec.use_blur:
         if spec.use_bintr and psi_bintr is not None:
-            rho_3d, B_tot_asu, _ = _render_bintr_and_pullback(
-                grid, gO_bar, gH_bar, T_pin_asu, P_near_asu, psi_bintr, B_map, need_grad=False, fft_workers=w_fft
+            rho_3d, B_tot_m, _ = _render_bintr_and_pullback(
+                grid, gO_m, gH_m, tpin_m, pnear_m, psi_bintr, B_map,
+                need_grad=False, fft_workers=w_fft, mw=mw,
             )
+            B_tot_asu = np.sum((mw[:, None] * gO_m) * B_tot_m, axis=0) / np.maximum(gO_bar, 1e-8)
             g_hat = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
         else:
             if bk != 'python':
@@ -2720,10 +2939,13 @@ def forward_direct(spec: WaterFieldSpec, grid: ASUGrid, members, member_weights,
                 solute_hv_m.append(np.asarray(x_m[hv_sel], dtype=np.float64))
         aux = {
             'rho_3d': rho_3d,
+            'gO_m': gO_m,
+            's_open_m': s_open,
             'f_open_asu': f_open_asu,
             'gcore_asu': gcore_bar,
-            'T_pin_asu': T_pin_asu,
-            'P_near_asu': P_near_asu,
+            'T_pin_asu': tpin_m,
+            'P_near_asu': pnear_m,
+            'B_tot_m': B_tot_m if B_tot_m is not None else np.full((M, n_asu), float(B_map), dtype=np.float64),
             'B_tot_asu': B_tot_asu if B_tot_asu is not None else np.full(n_asu, float(B_map), dtype=np.float64),
             'solute_hv_xyz_m': solute_hv_m,
             'member_weights': mw,
@@ -2749,14 +2971,14 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
     gO_bar = mw @ gO_m
     gH_bar = (mw @ gH_m) if gH_m is not None else None
 
-    w_fft = max(1, min(8, int(os.environ.get('OMP_NUM_THREADS', '4'))))
+    w_fft = parse_omp_threads(default=4, cap=8)
     pb_bintr = None
     if spec.use_blur:
         if spec.use_bintr and psi_bintr is not None:
             F_elec = None
             rho_3d, _, pb_bintr = _render_bintr_and_pullback(
-                grid, gO_bar, gH_bar, getattr(ds, 'T_pin_asu', None), getattr(ds, 'P_near_asu', None),
-                psi_bintr, ds.B_map, need_grad=compute_grad, fft_workers=w_fft, warn_missing=True,
+                grid, gO_m, gH_m, getattr(ds, 'T_pin_asu', None), getattr(ds, 'P_near_asu', None),
+                psi_bintr, ds.B_map, need_grad=compute_grad, fft_workers=w_fft, warn_missing=True, mw=mw,
             )
             g_hat_base = grid.full_3d_to_asu_mean(rho_3d) / RHO_BULK
         else:
@@ -2806,11 +3028,13 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
     dL_dbase = dL_dghat * scale_k
 
     grad_psi_bintr = None
+    dL_dgO_m = None
+    dL_dgH_m = None
     if spec.use_blur:
         g_rho_3d = grid.asu_to_full_3d((dL_dbase / RHO_BULK) / grid.orbit_mult)
         F_grho = sp_fft.rfftn(g_rho_3d, axes=(0, 1, 2), workers=w_fft)
         if pb_bintr is not None:
-            dL_dgO_bar, dL_dgH_bar, grad_psi_bintr, grad_B_bintr = pb_bintr(F_grho)
+            dL_dgO_m, dL_dgH_m, grad_psi_bintr, grad_B_bintr = pb_bintr(F_grho)
             grad_B = grad_B_bintr if return_grad_B else 0.0
         else:
             grad_gO_3d = grid.n_bulk * sp_fft.irfftn(ds.Kw * F_grho, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
@@ -2829,13 +3053,13 @@ def forward_and_grad(spec: WaterFieldSpec, ds: DatasetBundle, theta, ds_index=0,
                 grad_B = -float(np.sum(rfft_w * grid.stol2 * np.real(np.conj(F_grho) * F_elec))) / float(grid.nvox)
             else:
                 grad_B = 0.0
+            dL_dgO_m = np.outer(mw, dL_dgO_bar)
+            dL_dgH_m = np.outer(mw, dL_dgH_bar) if dL_dgH_bar is not None else None
     else:
-        dL_dgO_bar = dL_dbase
-        dL_dgH_bar = None
+        dL_dgO_m = np.outer(mw, dL_dbase)
+        dL_dgH_m = None
         grad_B = 0.0
 
-    dL_dgO_m = np.outer(mw, dL_dgO_bar)
-    dL_dgH_m = np.outer(mw, dL_dgH_bar) if dL_dgH_bar is not None else None
     grad_theta = pb_theta(dL_dgO_m, dL_dgH_m, dL_dlogk)
     if grad_psi_bintr is not None and spec.use_bintr:
         i_bi = (

@@ -432,15 +432,88 @@ def parse_multi_altloc_pdb(pdb_path):
     return cryst1_line, res_order, residues
 
 
+def _effective_blank_occupancies(blank_clean):
+    """Return list of `(atom_dict, eff_occ)` for blank-altloc atoms, clamping riding H/D <= bonded heavy parent occ."""
+    hv_with_occ = [
+        (a, min(max(float(a['occ']), 0.0), 1.0))
+        for a in blank_clean
+        if a['elem'] not in ('H', 'D') and a['occ'] > 0
+    ]
+    out = []
+    for a in blank_clean:
+        if a['elem'] not in ('H', 'D'):
+            if a['occ'] > 0:
+                out.append((a, min(max(float(a['occ']), 0.0), 1.0)))
+        else:
+            parent_occ = 1.0
+            if hv_with_occ:
+                best_d = 99.0
+                for ha, hocc in hv_with_occ:
+                    d = dist(a['pos'], ha['pos'])
+                    if d < best_d:
+                        best_d = d
+                        if d <= 1.35:
+                            parent_occ = hocc
+            if a['occ'] > 0:
+                eff = min(float(a['occ']), parent_occ, 1.0)
+            else:
+                eff = parent_occ
+            if eff > 0.0:
+                out.append((a, eff))
+    return out
+
+
+def _cluster_partial_occ_cuts(occs_below_095, merge_tol=0.025):
+    """Cluster partial occupancies in `(0, 0.95)` within `merge_tol` into ascending interval endpoints."""
+    vals = sorted(float(q) for q in occs_below_095 if 0.0 < float(q) < 0.95)
+    if not vals:
+        return []
+    groups = [[vals[0]]]
+    for v in vals[1:]:
+        if v - (sum(groups[-1]) / len(groups[-1])) <= merge_tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return [sum(g) / len(g) for g in groups]
+
+
+def _assign_state_slots(ws_norm, nconf, q_grid):
+    """Compute stratified quantile slots and Hamilton largest-remainder integer slots for `ws_norm`."""
+    n_st = len(ws_norm)
+    cum = []
+    s = 0.0
+    for w in ws_norm:
+        s += w
+        cum.append(s)
+    slots = []
+    for q in q_grid:
+        k = 0
+        while k < len(cum) and cum[k] <= q:
+            k += 1
+        slots.append(min(k, n_st - 1))
+
+    exact = [w * nconf for w in ws_norm]
+    cnts = [int(math.floor(x)) for x in exact]
+    rem = nconf - sum(cnts)
+    for k in sorted(range(len(exact)), key=lambda k: -(exact[k] - cnts[k]))[:rem]:
+        cnts[k] += 1
+    hslots = []
+    for k, c in enumerate(cnts):
+        hslots.extend([k] * c)
+    return slots, hslots
+
+
 def build_clean_states(res_order, residues, nconf=32):
-    """Build active conformer states per residue, dropping riding-H ghosts while preserving H/D-only rotamer splits."""
+    """Build active conformer states per residue, dropping riding-H ghosts and expanding partial-occ (<0.95) vacancies."""
     states = {}
     alpha_slots = {}
     hamilton_slots = {}
     buggy_alpha_holes = 0
     dropped_ghosts = []
     restored_zero_h = 0
+    vacancy_residues = 0
     q_grid = [(m + 0.5) / nconf for m in range(nconf)]
+    allow_vacancy = (nconf > 1)
 
     for idx, rkey in enumerate(res_order):
         r = residues[rkey]
@@ -476,14 +549,18 @@ def build_clean_states(res_order, residues, nconf=32):
         else:
             blank_clean = [a for a in r['blank_raw'] if a['occ'] > 0 and a['elem'] not in ('H', 'D')]
 
+        blank_with_eff = _effective_blank_occupancies(blank_clean)
+        blank_hv_effs = [eff for a, eff in blank_with_eff if a['elem'] not in ('H', 'D')]
+
         any_alt_has_heavy = any(
-            a['elem'] not in ('H', 'D') for ats in r['alts_raw'].values() for a in ats
+            a['elem'] not in ('H', 'D') and a['occ'] > 0 for ats in r['alts_raw'].values() for a in ats
         )
 
         valid_letters = []
         ws_raw = []
         alt_atom_lists = {}
-        if blank_hv_pos and not any_alt_has_heavy and r['alts_raw']:
+        pure_h_rotamer_split = bool(blank_hv_pos and not any_alt_has_heavy and r['alts_raw'])
+        if pure_h_rotamer_split:
             # Pure H/D rotamer split on a single-conformer heavy residue (e.g. Ser HG A/B): keep H/D states!
             for L in sorted(r['alts_raw'].keys()):
                 ats = r['alts_raw'][L]
@@ -516,52 +593,79 @@ def build_clean_states(res_order, residues, nconf=32):
                 alt_atom_lists[L] = kept
 
         if not valid_letters:
-            comb = [dict(a) for a in blank_clean]
-            amap = {a['name']: a for a in comb}
-            hv = [(a['name'], a['elem'], a['pos']) for a in comb if a['elem'] not in ('H', 'D')]
-            states[idx] = [{'label': '_', 'occ': 1.0, 'raw_occ': 1.0, 'atoms': amap, 'heavy': hv, 'all_atoms': comb}]
-            alpha_slots[idx] = [0] * nconf
-            hamilton_slots[idx] = [0] * nconf
-        else:
-            tot = sum(ws_raw)
-            ws_norm = [w / tot for w in ws_raw]
-            st_list = []
-            for L, wn, wr in zip(valid_letters, ws_norm, ws_raw):
-                comb = [dict(a) for a in blank_clean] + alt_atom_lists[L]
+            partial_cuts = _cluster_partial_occ_cuts(blank_hv_effs) if allow_vacancy else []
+            if not partial_cuts:
+                comb = [dict(a) for a, _ in blank_with_eff]
                 amap = {a['name']: a for a in comb}
                 hv = [(a['name'], a['elem'], a['pos']) for a in comb if a['elem'] not in ('H', 'D')]
-                st_list.append({'label': L, 'occ': wn, 'raw_occ': wr, 'atoms': amap, 'heavy': hv, 'all_atoms': comb})
-            states[idx] = st_list
+                states[idx] = [{'label': '_', 'occ': 1.0, 'raw_occ': 1.0, 'atoms': amap, 'heavy': hv, 'all_atoms': comb}]
+                alpha_slots[idx] = [0] * nconf
+                hamilton_slots[idx] = [0] * nconf
+            else:
+                vacancy_residues += 1
+                bounds = [0.0] + partial_cuts + [1.0]
+                st_list = []
+                ws_norm = []
+                for s_i in range(len(bounds) - 1):
+                    w_s = bounds[s_i + 1] - bounds[s_i]
+                    if w_s <= 1e-6:
+                        continue
+                    q_mid = 0.5 * (bounds[s_i] + bounds[s_i + 1])
+                    comb = [dict(a) for a, eff in blank_with_eff if eff > q_mid]
+                    amap = {a['name']: a for a in comb}
+                    hv = [(a['name'], a['elem'], a['pos']) for a in comb if a['elem'] not in ('H', 'D')]
+                    lbl = '_' if s_i == 0 else (f'_{s_i}' if hv else '_vac')
+                    st_list.append({'label': lbl, 'occ': w_s, 'raw_occ': w_s, 'atoms': amap, 'heavy': hv, 'all_atoms': comb})
+                    ws_norm.append(w_s)
+                tot_s = sum(ws_norm)
+                ws_norm = [w / tot_s for w in ws_norm]
+                for st_d, wn in zip(st_list, ws_norm):
+                    st_d['occ'] = wn
+                states[idx] = st_list
+                slots, hslots = _assign_state_slots(ws_norm, nconf, q_grid)
+                alpha_slots[idx] = slots
+                hamilton_slots[idx] = hslots
+        else:
+            tot = sum(ws_raw)
+            if allow_vacancy and (not pure_h_rotamer_split) and (0.0 < tot < 0.95):
+                vacancy_residues += 1
+                w_vac = 1.0 - tot
+                ws_norm = list(ws_raw) + [w_vac]
+                st_list = []
+                cum_q = 0.0
+                for L, wn, wr in zip(valid_letters, ws_raw, ws_raw):
+                    q_mid = cum_q + 0.5 * wn
+                    cum_q += wn
+                    base_blank = [dict(a) for a, eff in blank_with_eff if eff > q_mid]
+                    comb = base_blank + alt_atom_lists[L]
+                    amap = {a['name']: a for a in comb}
+                    hv = [(a['name'], a['elem'], a['pos']) for a in comb if a['elem'] not in ('H', 'D')]
+                    st_list.append({'label': L, 'occ': wn, 'raw_occ': wr, 'atoms': amap, 'heavy': hv, 'all_atoms': comb})
+                q_vac_mid = tot + 0.5 * w_vac
+                vac_comb = [dict(a) for a, eff in blank_with_eff if eff > q_vac_mid]
+                vac_amap = {a['name']: a for a in vac_comb}
+                vac_hv = [(a['name'], a['elem'], a['pos']) for a in vac_comb if a['elem'] not in ('H', 'D')]
+                st_list.append({'label': '_vac', 'occ': w_vac, 'raw_occ': w_vac, 'atoms': vac_amap, 'heavy': vac_hv, 'all_atoms': vac_comb})
+                states[idx] = st_list
+            else:
+                ws_norm = [w / tot for w in ws_raw]
+                st_list = []
+                for L, wn, wr in zip(valid_letters, ws_norm, ws_raw):
+                    comb = [dict(a) for a, _ in blank_with_eff] + alt_atom_lists[L]
+                    amap = {a['name']: a for a in comb}
+                    hv = [(a['name'], a['elem'], a['pos']) for a in comb if a['elem'] not in ('H', 'D')]
+                    st_list.append({'label': L, 'occ': wn, 'raw_occ': wr, 'atoms': amap, 'heavy': hv, 'all_atoms': comb})
+                states[idx] = st_list
 
-            # Stratified quantile slots
-            cum = []
-            s = 0.0
-            for w in ws_norm:
-                s += w
-                cum.append(s)
-            slots = []
-            for q in q_grid:
-                k = 0
-                while k < len(cum) and cum[k] <= q:
-                    k += 1
-                slots.append(min(k, len(st_list) - 1))
+            slots, hslots = _assign_state_slots(ws_norm, nconf, q_grid)
             alpha_slots[idx] = slots
-
-            # Largest-remainder (Hamilton) integer counts summing to nconf
-            exact = [w * nconf for w in ws_norm]
-            cnts = [int(math.floor(x)) for x in exact]
-            rem = nconf - sum(cnts)
-            for k in sorted(range(len(exact)), key=lambda k: -(exact[k] - cnts[k]))[:rem]:
-                cnts[k] += 1
-            hslots = []
-            for k, c in enumerate(cnts):
-                hslots.extend([k] * c)
             hamilton_slots[idx] = hslots
 
     meta = {
         'buggy_alpha_holes': buggy_alpha_holes,
         'dropped_ghosts': dropped_ghosts,
         'restored_zero_h': restored_zero_h,
+        'vacancy_residues': vacancy_residues,
     }
     return states, alpha_slots, hamilton_slots, meta
 

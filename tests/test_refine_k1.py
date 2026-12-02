@@ -267,21 +267,32 @@ class TestRefineK1Integration(unittest.TestCase):
             m_p.set_data(np.column_stack([H, np.abs(Fp), np.degrees(np.angle(Fp))]).astype(np.float32))
             m_p.write_to_file(fpart_mtz)
 
-            invoke_phenix_k1_subprocess(
-                pp,
-                [
-                    pdb_p,
-                    data_mtz,
-                    "refinement.main.number_of_macro_cycles=0",
-                    f"refinement.input.bulk_solvent_map.file_name={fpart_mtz}",
-                    "output.export_final_f_model=True",
-                    "output.prefix=e2e",
-                    "--overwrite",
-                ],
-                fix_k_mask=1.0,
-                cwd=td,
-                log_path=os.path.join(td, "e2e.log"),
-            )
+            e2e_log = os.path.join(td, "e2e.log")
+            try:
+                invoke_phenix_k1_subprocess(
+                    pp,
+                    [
+                        pdb_p,
+                        data_mtz,
+                        "refinement.main.number_of_macro_cycles=0",
+                        f"refinement.input.bulk_solvent_map.file_name={fpart_mtz}",
+                        "output.export_final_f_model=True",
+                        "output.prefix=e2e",
+                        "--overwrite",
+                    ],
+                    fix_k_mask=1.0,
+                    cwd=td,
+                    log_path=e2e_log,
+                )
+            except RuntimeError as exc:
+                log_txt = ""
+                if os.path.isfile(e2e_log):
+                    with open(e2e_log, "r", encoding="utf-8", errors="replace") as lf:
+                        log_txt = lf.read()
+                comb = f"{exc}\n{log_txt}"
+                if "molprobity.reduce" in comb or "reduce: not found" in comb:
+                    self.skipTest("Host Phenix installation lacks molprobity.reduce")
+                raise
             fm_out = os.path.join(td, "e2e_001_f_model.mtz")
             map_out = os.path.join(td, "e2e_001.mtz")
             self.assertTrue(os.path.isfile(fm_out))

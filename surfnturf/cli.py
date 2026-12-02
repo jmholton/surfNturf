@@ -23,6 +23,7 @@ from .io import (
     write_fpart_mtz_on_hkl,
     write_fpart_mtz_to_dmin,
     predict_maps_for_target,
+    place_explicit_waters_from_solvent,
 )
 from .reconnect import reconnect_pdb_to_conformers, write_member_pdbs
 
@@ -301,7 +302,6 @@ def _cmd_fit_bmob(args):
         ds_slim.B_intr_asu, _ = eval_bintr_asu_and_pullback(
             grid.n_asu, ds_slim.T_pin_asu, ds_slim.P_near_asu, psi_bintr_0
         )
-    mob_asu = reduce_mobility_features_to_asu(mob_feat, wts)
     renderer = MultiBRenderer(grid)
     gO_m, gH_m, sk, _ = compute_pmf_density_with_pullback(spec, ds_slim, theta, need_grad=False)
     cached = (gO_m, gH_m, sk)
@@ -330,7 +330,7 @@ def _cmd_fit_bmob(args):
 
     if args.mode == "auto":
         out = fit_bmob_blind_gated(
-            renderer, target_full, ds_slim, mob_asu, cached,
+            renderer, target_full, ds_slim, mob_feat, cached,
             displace_mode=disp_mode, keep_asu=keep_asu, kmask_mode=km_mode,
             fwhm_A=fwhm_arg, lam_z=lam_arg, maxiter=args.maxiter,
         )
@@ -343,13 +343,13 @@ def _cmd_fit_bmob(args):
         mode_desc = "uniform"
     elif args.mode == "phys":
         out = fit_physical_bmob_on_work(
-            renderer, targ_fit, ds_slim, mob_asu, cached, displace_mode=disp_mode, keep_asu=keep_asu,
+            renderer, targ_fit, ds_slim, mob_feat, cached, displace_mode=disp_mode, keep_asu=keep_asu,
             kmask_mode=km_mode, maxiter=args.maxiter,
         )
         mode_desc = "phys"
     elif args.mode == "tb32":
         p_out = fit_physical_bmob_on_work(
-            renderer, targ_fit, ds_slim, mob_asu, cached, displace_mode=disp_mode, keep_asu=keep_asu,
+            renderer, targ_fit, ds_slim, mob_feat, cached, displace_mode=disp_mode, keep_asu=keep_asu,
             kmask_mode=km_mode, maxiter=args.maxiter,
         )
         out = fit_spatial_bmob_on_work(
@@ -359,11 +359,11 @@ def _cmd_fit_bmob(args):
         mode_desc = f"tb32(fwhm={out['fwhm_A']:.2f}A)"
     else:
         p_out = fit_physical_bmob_on_work(
-            renderer, targ_fit, ds_slim, mob_asu, cached, displace_mode=disp_mode, keep_asu=keep_asu,
+            renderer, targ_fit, ds_slim, mob_feat, cached, displace_mode=disp_mode, keep_asu=keep_asu,
             kmask_mode=km_mode, maxiter=args.maxiter,
         )
         out = fit_joint_pmf_and_bmob_on_work(
-            renderer, targ_fit, ds_slim, spec, theta, mob_asu, p_out["psi"], fwhm_A=fwhm_arg, lam_z=lam_arg,
+            renderer, targ_fit, ds_slim, spec, theta, mob_feat, p_out["psi"], fwhm_A=fwhm_arg, lam_z=lam_arg,
             displace_mode=disp_mode, keep_asu=keep_asu, kmask_mode=km_mode, maxiter=args.maxiter,
         )
         mode_desc = f"joint(fwhm={out['fwhm_A']:.2f}A)"
@@ -387,7 +387,7 @@ def _cmd_fit_bmob(args):
             out["r_train"], out["r_val"], out["r_work"], out["r_free"] = r_tr, r_vl, r_wk, r_fr
         out["r_val_fmodel_ref"] = target_full.eval_fmodel_ref_rval()
 
-    summarize_bmob_microenvironments(mode_desc, out["B_eff_asu"], mob_asu, wts)
+    summarize_bmob_microenvironments(mode_desc, out["B_eff_asu"], mob_feat, wts)
     solv_3d = out["solv_3d"]
     bulk_str = ""
     if km_mode == "global_scalar":
@@ -675,7 +675,6 @@ def _cmd_fit_chem(args):
         ds_slim.B_intr_asu, _ = eval_bintr_asu_and_pullback(
             grid.n_asu, ds_slim.T_pin_asu, ds_slim.P_near_asu, psi_bintr_c
         )
-    mob_asu = reduce_mobility_features_to_asu(mob_feat, wts)
     renderer = MultiBRenderer(grid)
     gO_0, gH_0, sk_0, _ = compute_pmf_density_with_pullback(spec, ds_slim, theta, need_grad=False)
     cached_0 = (gO_0, gH_0, sk_0)
@@ -695,14 +694,14 @@ def _cmd_fit_chem(args):
         bmob_tag = "b5"
     elif args.bmob_init == "phys":
         out_p = fit_physical_bmob_on_work(
-            renderer, target_full.for_training_subset(), ds_slim, mob_asu, cached_0,
+            renderer, target_full.for_training_subset(), ds_slim, mob_feat, cached_0,
             displace_mode=disp_mode, keep_asu=keep_asu, kmask_mode=km_mode, maxiter=35,
         )
         z_mob_m = out_p["z_phys"]
         bmob_tag = "phys"
     else:
         bm_out = fit_bmob_blind_gated(
-            renderer, target_full, ds_slim, mob_asu, cached_0,
+            renderer, target_full, ds_slim, mob_feat, cached_0,
             displace_mode=disp_mode, keep_asu=keep_asu, kmask_mode=km_mode, maxiter=35,
         )
         bmob_tag = bm_out["selected_stage"]
@@ -1098,6 +1097,44 @@ def _cmd_backends(_args):
     print(json.dumps(backend_info(), indent=2))
 
 
+def _cmd_place_waters(args):
+    bmob_p = None if str(args.bmob).strip().lower() in ("", "none") else args.bmob
+    gsp = float(args.grid)
+    exact_shape = None
+    if args.hkl and os.path.isfile(args.hkl):
+        ref_m = gemmi.read_mtz_file(args.hkl)
+        ref_m.update_reso()
+        st_tmp = _sample_structure_for_target(args.pdb)
+        if st_tmp.cell.is_crystal():
+            c_tmp, sg_tmp = resolve_crystal_symmetry(st_tmp.cell, st_tmp.spacegroup_hm, source_desc=str(args.pdb))
+            exact_shape, gsp = _choose_nyquist_safe_shape(
+                c_tmp, sg_tmp, gsp, float(ref_m.resolution_high()), ref_m.make_miller_array()
+            )
+        else:
+            gsp = _nyquist_safe_grid_spacing(gsp, float(ref_m.resolution_high()))
+    elif str(args.dmin).lower() != "none":
+        gsp = _nyquist_safe_grid_spacing(gsp, float(args.dmin))
+
+    info = place_explicit_waters_from_solvent(
+        pdb_path=args.pdb,
+        out_prefix=args.out_prefix,
+        hkl_mtz=args.hkl,
+        dmin=None if str(args.dmin).lower() == "none" else float(args.dmin),
+        weights=args.weights,
+        B_map=float(args.B),
+        bmob_preset=bmob_p,
+        grid_spacing=gsp,
+        exact_shape=exact_shape,
+        nconf=int(args.nconf),
+        mode=args.mode,
+        min_occ=float(args.min_occ),
+        min_dist_existing_wat=float(args.min_dist_wat),
+        chain_id=args.chain,
+        complete_h=(not args.no_complete_h),
+    )
+    print(json.dumps(info, indent=2))
+
+
 def build_parser() -> argparse.ArgumentParser:
     backend_parent = argparse.ArgumentParser(add_help=False)
     backend_parent.add_argument(
@@ -1366,6 +1403,28 @@ def build_parser() -> argparse.ArgumentParser:
     # 12. backends
     sbk = sub.add_parser("backends", parents=[backend_parent], help="Inspect available and active compute backends (python, omp, cuda).")
     sbk.set_defaults(func=_cmd_backends)
+
+    # 13. place-waters
+    spw = sub.add_parser(
+        "place-waters",
+        parents=[backend_parent],
+        help="Place explicit HOH atoms at predicted open-conformer hydration peaks and write matched water-displaced continuum FPART.",
+    )
+    spw.add_argument("pdb", help="Input macromolecular PDB/mmCIF file.")
+    spw.add_argument("out_prefix", help="Output prefix for _with_waters.pdb, _bulk.ccp4, and optional _fpart.mtz.")
+    spw.add_argument("--hkl", default=None, help="Optional reference diffraction MTZ onto whose HKL indices FPART/PHIPART are written.")
+    spw.add_argument("--dmin", default="none", help="Optional dmin (A) for standalone FPART MTZ when --hkl is omitted (default: none).")
+    spw.add_argument("--weights", default="v3_kl", help="Weights for hydration site prediction (default: v3_kl for multi-altloc OZ + Arg forks).")
+    spw.add_argument("--B", type=float, default=5.0, help="Base rendering B-factor in A^2 when --bmob is omitted (default: 5.0).")
+    spw.add_argument("--bmob", default="dry_a4", help="0-shot physical mobility preset ('dry_a4', 'wet_b5b', or 'none'; default: dry_a4).")
+    spw.add_argument("--grid", type=float, default=0.45, help="Target grid spacing in A (default: 0.45).")
+    spw.add_argument("--nconf", type=int, default=32, help="Conformer count for multi-altloc / partial-occ expansion (default: 32).")
+    spw.add_argument("--mode", default="auto", help="Ensemble mode ('auto', 'letters', 'reconnect', 'quantiles').")
+    spw.add_argument("--min-occ", type=float, default=0.20, help="Minimum predicted site occupancy to place as explicit HOH (default: 0.20).")
+    spw.add_argument("--min-dist-wat", type=float, default=2.20, help="Minimum crystal-symmetric distance (A) to existing HOH atoms (default: 2.20).")
+    spw.add_argument("--chain", default="W", help="Chain ID for newly placed HOH residues when no water chain exists (default: W).")
+    spw.add_argument("--no-complete-h", action="store_true", help="Disable automatic riding-hydrogen completion.")
+    spw.set_defaults(func=_cmd_place_waters)
 
     return p
 

@@ -30,6 +30,8 @@ _CSRC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_csrc")
 _OMP_SRC = os.path.join(_CSRC_DIR, "accel_omp.c")
 _CUDA_SRC = os.path.join(_CSRC_DIR, "accel_cuda.cu")
 
+MAX_ACCEL_TYPES = 32
+
 _BACKEND_ALIASES = {
     "auto": "auto",
     "python": "python",
@@ -43,28 +45,45 @@ _BACKEND_ALIASES = {
     "gpu": "cuda",
 }
 
-_REQUESTED_BACKEND = _BACKEND_ALIASES.get(
-    os.environ.get("SURFNTURF_BACKEND", "auto").strip().lower(), "auto"
-)
 
-_OMP_LIB = None
-_OMP_LOAD_ERR = None
-_OMP_LIB_PATH = None
-_OMP_CC_USED = None
-
-_CUDA_LIB = None
-_CUDA_LOAD_ERR = None
-_CUDA_LIB_PATH = None
-_CUDA_NVCC_USED = None
+def parse_omp_threads(default: int = 4, cap: int = 8) -> int:
+    """Parse `OMP_NUM_THREADS` safely (including nested `'4,2'` syntax) into `[1, cap]`."""
+    raw = os.environ.get("OMP_NUM_THREADS", "").strip()
+    if not raw:
+        return max(1, min(int(cap), int(default)))
+    head = raw.split(",")[0].strip()
+    try:
+        val = int(head)
+    except ValueError:
+        val = int(default)
+    if val < 1:
+        val = 1
+    return min(int(cap), val)
 
 
 def _normalize_backend_name(mode: str) -> str:
     key = str(mode).strip().lower()
+    if not key:
+        return "auto"
     if key not in _BACKEND_ALIASES:
         raise ValueError(
             f"Unknown surfNturf backend {mode!r}; choose from 'auto', 'python', 'omp', or 'cuda'."
         )
     return _BACKEND_ALIASES[key]
+
+
+_REQUESTED_BACKEND = _normalize_backend_name(os.environ.get("SURFNTURF_BACKEND", "auto"))
+
+_OMP_LIB = None
+_OMP_LOAD_ERR = None
+_OMP_LIB_PATH = None
+_OMP_CC_USED = None
+_OMP_FLAGS_USED = None
+
+_CUDA_LIB = None
+_CUDA_LOAD_ERR = None
+_CUDA_LIB_PATH = None
+_CUDA_NVCC_USED = None
 
 
 def _cache_dir() -> str:
@@ -175,6 +194,9 @@ def _bind_omp_signatures(lib):
     p_f32 = POINTER(c_float)
     p_i32 = POINTER(c_int32)
 
+    lib.snf_omp_is_openmp.argtypes = []
+    lib.snf_omp_is_openmp.restype = c_int
+
     lib.snf_omp_get_max_threads.argtypes = []
     lib.snf_omp_get_max_threads.restype = c_int
 
@@ -254,6 +276,31 @@ def _bind_omp_signatures(lib):
         p_f64, p_f64, p_f64, c_int64, c_double, c_double, c_double, p_f64, p_f64
     ]
     lib.snf_omp_tet_oz_bwd.restype = None
+
+    lib.snf_omp_oz_cond_open.argtypes = [p_f64, p_f64, c_int, c_int64, c_double, p_f64, p_f64]
+    lib.snf_omp_oz_cond_open.restype = None
+
+    lib.snf_omp_oz_activate_and_bar.argtypes = [
+        p_f64, p_f64, p_f64, c_int, c_int64, c_int, c_double, c_double, p_f64, p_f64, p_f64
+    ]
+    lib.snf_omp_oz_activate_and_bar.restype = None
+
+    lib.snf_omp_oz_bwd_act.argtypes = [
+        p_f64, p_f64, p_f64, p_f64, c_int, c_int64, c_int, c_double, c_double, p_f64, p_f64, p_f64
+    ]
+    lib.snf_omp_oz_bwd_act.restype = c_double
+
+    lib.snf_omp_gemv_f32_fwd.argtypes = [p_f32, p_f64, c_int64, c_int, c_int, p_f64]
+    lib.snf_omp_gemv_f32_fwd.restype = None
+
+    lib.snf_omp_gemv_f32_bwd.argtypes = [p_f64, p_f32, c_int64, c_int, c_int, p_f64]
+    lib.snf_omp_gemv_f32_bwd.restype = None
+
+    lib.snf_omp_gemv_f64_fwd.argtypes = [p_f64, p_f64, c_int64, c_int, c_int, p_f64]
+    lib.snf_omp_gemv_f64_fwd.restype = None
+
+    lib.snf_omp_gemv_f64_bwd.argtypes = [p_f64, p_f64, c_int64, c_int, c_int, p_f64]
+    lib.snf_omp_gemv_f64_bwd.restype = None
 
 
 def _bind_cuda_signatures(lib):
@@ -387,8 +434,8 @@ def _bind_cuda_signatures(lib):
 
 
 def ensure_omp_lib():
-    """Compile (if needed) and load `_accel_omp` shared library; returns CDLL or None."""
-    global _OMP_LIB, _OMP_LOAD_ERR, _OMP_LIB_PATH, _OMP_CC_USED
+    """Compile (if needed) and load `_accel_omp` shared library with real OpenMP enabled; returns CDLL or None."""
+    global _OMP_LIB, _OMP_LOAD_ERR, _OMP_LIB_PATH, _OMP_CC_USED, _OMP_FLAGS_USED
     if _OMP_LIB is not None:
         return _OMP_LIB
     if _OMP_LOAD_ERR is not None:
@@ -405,57 +452,70 @@ def ensure_omp_lib():
     with open(_OMP_SRC, "rb") as f:
         src_bytes = f.read()
 
-    key_str = f"omp_v1|{cc}|{platform.system()}|{platform.machine()}".encode("utf-8")
-    digest = hashlib.sha256(src_bytes + key_str).hexdigest()[:16]
     ext = _shared_ext()
-    out_so = os.path.join(_cache_dir(), f"_accel_omp_{digest}{ext}")
+    if sys.platform.startswith("win"):
+        flag_sets = [
+            ["-std=gnu99", "-O3", "-fopenmp", "-shared"],
+        ]
+        tail_libs = []
+    elif sys.platform == "darwin":
+        flag_sets = [
+            ["-std=gnu99", "-O3", "-fopenmp", "-shared", "-fPIC"],
+            ["-std=gnu99", "-O3", "-Xpreprocessor", "-fopenmp", "-shared", "-fPIC"],
+        ]
+        tail_libs = [["-lm"], ["-lomp", "-lm"]]
+    else:
+        flag_sets = [
+            ["-std=gnu99", "-O3", "-fopenmp", "-shared", "-fPIC"],
+        ]
+        tail_libs = [["-lm"]]
 
-    if not os.path.isfile(out_so):
-        tmp_so = f"{out_so}.tmp.{os.getpid()}"
-        if sys.platform.startswith("win"):
-            attempts = [
-                [cc, "-std=gnu99", "-O3", "-fopenmp", "-shared", _OMP_SRC, "-o", tmp_so],
-                [cc, "-std=gnu99", "-O3", "-shared", _OMP_SRC, "-o", tmp_so],
-            ]
-        else:
-            attempts = [
-                [cc, "-std=gnu99", "-O3", "-fopenmp", "-shared", "-fPIC", _OMP_SRC, "-lm", "-o", tmp_so],
-                [cc, "-std=gnu99", "-O3", "-shared", "-fPIC", _OMP_SRC, "-lm", "-o", tmp_so],
-            ]
-        last_err = ""
-        compiled = False
-        for cmd in attempts:
+    last_err = ""
+    for idx_f, flags in enumerate(flag_sets):
+        tlibs = tail_libs[idx_f] if idx_f < len(tail_libs) else (tail_libs[0] if tail_libs else [])
+        flag_sig = " ".join(flags + tlibs)
+        key_str = f"omp_v2|{cc}|{flag_sig}|{platform.system()}|{platform.machine()}".encode("utf-8")
+        digest = hashlib.sha256(src_bytes + key_str).hexdigest()[:16]
+        out_so = os.path.join(_cache_dir(), f"_accel_omp_{digest}{ext}")
+
+        if not os.path.isfile(out_so):
+            tmp_so = f"{out_so}.tmp.{os.getpid()}"
+            cmd = [cc] + flags + [_OMP_SRC] + tlibs + ["-o", tmp_so]
             try:
                 proc = subprocess.run(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False
                 )
                 if proc.returncode == 0 and os.path.isfile(tmp_so):
                     os.replace(tmp_so, out_so)
-                    compiled = True
-                    break
-                last_err = proc.stderr.decode("utf-8", errors="replace").strip()
+                else:
+                    last_err = proc.stderr.decode("utf-8", errors="replace").strip()
+                    continue
             except Exception as exc:
                 last_err = str(exc)
+                continue
             finally:
                 if os.path.isfile(tmp_so):
                     try:
                         os.remove(tmp_so)
                     except OSError:
                         pass
-        if not compiled and not os.path.isfile(out_so):
-            _OMP_LOAD_ERR = f"Failed to compile {_OMP_SRC} with {cc}: {last_err}"
-            return None
 
-    try:
-        lib = ctypes.CDLL(out_so)
-        _bind_omp_signatures(lib)
-        _OMP_LIB = lib
-        _OMP_LIB_PATH = out_so
-        _OMP_CC_USED = cc
-        return _OMP_LIB
-    except Exception as exc:
-        _OMP_LOAD_ERR = f"Failed to load {out_so}: {exc}"
-        return None
+        try:
+            lib = ctypes.CDLL(out_so)
+            _bind_omp_signatures(lib)
+            if int(lib.snf_omp_is_openmp()) != 1:
+                last_err = f"{out_so} loaded without _OPENMP active"
+                continue
+            _OMP_LIB = lib
+            _OMP_LIB_PATH = out_so
+            _OMP_CC_USED = cc
+            _OMP_FLAGS_USED = flag_sig
+            return _OMP_LIB
+        except Exception as exc:
+            last_err = f"Failed to load {out_so}: {exc}"
+
+    _OMP_LOAD_ERR = f"Failed to build OpenMP library from {_OMP_SRC} with {cc}: {last_err}"
+    return None
 
 
 def ensure_cuda_lib():
@@ -608,7 +668,9 @@ def backend_info() -> dict:
         "available": list(available_backends()),
         "omp": {
             "available": _OMP_LIB is not None,
+            "openmp_enabled": bool(_OMP_LIB is not None and int(_OMP_LIB.snf_omp_is_openmp()) == 1),
             "compiler": _OMP_CC_USED,
+            "flags": _OMP_FLAGS_USED,
             "lib_path": _OMP_LIB_PATH,
             "max_threads": int(_OMP_LIB.snf_omp_get_max_threads()) if _OMP_LIB is not None else 0,
             "error": _OMP_LOAD_ERR,
@@ -1167,7 +1229,7 @@ def accel_solv_to_fpart(solv_3d, cell_volume: float, hkl, backend: str):
         return out
 
     from scipy import fft as sp_fft
-    w_fft = max(1, min(8, int(os.environ.get("OMP_NUM_THREADS", "4"))))
+    w_fft = parse_omp_threads(default=4, cap=8)
     F_grid = sp_fft.ifftn(np.asarray(solv_3d, dtype=np.float64), axes=(0, 1, 2), workers=w_fft)
     out = float(cell_volume) * F_grid[hkl_i64[:, 0] % nu, hkl_i64[:, 1] % nv, hkl_i64[:, 2] % nw]
     in_nyq = (
@@ -1198,7 +1260,7 @@ def accel_fpart_grad_to_asu(grid, g_hat, hkl, dL_dFpart, clamp_nonneg: bool, rho
         return out
 
     from scipy import fft as sp_fft
-    w_fft = max(1, min(8, int(os.environ.get("OMP_NUM_THREADS", "4"))))
+    w_fft = parse_omp_threads(default=4, cap=8)
     nu, nv, nw = grid.shape
     in_nyq = (
         (hkl_i64[:, 0] >= -(nu // 2)) & (hkl_i64[:, 0] <= (nu - 1) // 2) &
@@ -1222,72 +1284,65 @@ def accel_fpart_grad_to_asu(grid, g_hat, hkl, dL_dFpart, clamp_nonneg: bool, rho
     return accel_full_3d_to_asu_grad(grid, dL_drho_3d, "omp") * float(rho_bulk)
 
 
-def accel_oz_pauli_forward(spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hbsol,
-                           need_grad: bool, fft_workers: int, backend: str):
-    """Accelerated multi-step radial + tetrahedral OZ + conditional + Rosenfeld Pauli cap forward pass."""
-    if backend == "cuda":
-        need_tet = bool(spec.use_oz and spec.use_tet_oz)
-        need_cav = bool(spec.use_pauli_cap)
-        lib, ctx = get_grid_cuda_ctx(grid, need_tet=need_tet, need_cav=need_cav)
+def _cuda_pose_fhbs_view(grid, F_hbsol, m: int, need_tet: bool):
+    if not need_tet or F_hbsol is None:
+        return None
+    from scipy import fft as sp_fft
+    arr = np.asarray(F_hbsol)
+    if np.iscomplexobj(arr):
+        f_m = arr[m] if arr.ndim == 4 else arr
+        return _as_c_cplx_f64_view(f_m)[1]
+    s_m = arr[m] if arr.ndim == 2 else arr
+    rho_m = accel_asu_to_full_3d(grid, s_m, "cuda")
+    f_m = sp_fft.rfftn(rho_m, axes=(0, 1, 2), workers=parse_omp_threads(default=4, cap=8))
+    return _as_c_cplx_f64_view(f_m)[1]
 
-        u_c = _as_c_f64(U_sol)
-        mw_c = _as_c_f64(mw)
-        M = int(u_c.shape[0])
-        n_asu = int(grid.n_asu)
-        voz_c = _as_c_f64(v_oz) if (spec.use_oz and v_oz is not None) else None
-        wtet_c = _as_c_f64(w_tet) if (need_tet and w_tet is not None) else None
-        fhbs_v = _as_c_cplx_f64_view(F_hbsol)[1] if (need_tet and F_hbsol is not None) else None
 
-        gO_m = np.empty((M, n_asu), dtype=np.float64)
-        gO_bar = np.empty(n_asu, dtype=np.float64)
-        tape_ptr = c_void_p(0)
-
-        rc = lib.snf_cuda_oz_pauli_forward(
-            ctx, M, _ptr_f64(u_c), _ptr_f64(mw_c),
-            int(bool(spec.use_langmuir)), float(logit_alpha) if logit_alpha is not None else 0.0,
-            int(bool(spec.use_oz)), int(spec.n_oz), int(max(1, spec.n_oz_steps)) if spec.use_oz else 0,
-            _ptr_f64(voz_c),
-            int(need_tet), _ptr_f64(wtet_c), _ptr_f64(fhbs_v),
-            int(bool(spec.zero_bulk_offset)),
-            int(bool(getattr(spec, "use_cond_oz", False))),
-            int(need_cav),
-            int(bool(need_grad)),
-            _ptr_f64(gO_m), _ptr_f64(gO_bar),
-            ctypes.byref(tape_ptr),
-        )
-        if rc != 0:
-            raise RuntimeError(f"snf_cuda_oz_pauli_forward failed ({rc})")
-        tape = _CudaTapeHandle(lib, "snf_cuda_oz_tape_destroy", int(tape_ptr.value or 0)) if need_grad else None
-        return gO_m, gO_bar, tape
-
-    # backend == "omp": batched 9-channel PocketFFT + OpenMP fused TetOZ & orbit kernels
+def _omp_oz_pauli_batch_fwd(spec, grid, U_batch: np.ndarray, logit_alpha, v_oz, w_tet,
+                            F_hbsol, m_indices, need_grad: bool, fft_workers: int):
+    """Accelerated OpenMP + batched PocketFFT pose-pure OZ/TetOZ/Pauli forward pass for `B` poses."""
     import math
     from scipy import fft as sp_fft
     from scipy.special import expit
     from .field import (
         OZ_DAMP, N_CAV_MAX, BETA_CAV, _COND_SIG_REF,
-        softplus, _activate_g_from_U, _repulsive_open_indicator,
+        softplus, _extract_pose_fhbs_batch,
     )
 
     lib = ensure_omp_lib()
-    n_asu = grid.n_asu
+    ht = get_grid_host_tables(grid)
+    B, n_asu = U_batch.shape
     nvox = grid.nvox
     alpha = float(expit(logit_alpha)) if spec.use_langmuir else 0.0
     z0 = float(logit_alpha) if spec.use_langmuir else 0.0
+    mw_one = np.array([1.0], dtype=np.float64)
 
     use_cond = bool(getattr(spec, "use_cond_oz", False))
+    u_c = _as_c_f64(U_batch)
     if use_cond:
-        s_open = _repulsive_open_indicator(U_sol)
-        f_open = (mw @ s_open) / _COND_SIG_REF
-        f_eff = 0.15 + 0.85 * f_open
+        s_open = np.empty((B, n_asu), dtype=np.float64)
+        f_eff = np.empty((B, n_asu), dtype=np.float64)
+        for b in range(B):
+            lib.snf_omp_oz_cond_open(
+                _ptr_f64(u_c[b]), _ptr_f64(mw_one), 1, int(n_asu), float(_COND_SIG_REF),
+                _ptr_f64(s_open[b]), _ptr_f64(f_eff[b]),
+            )
     else:
         s_open = None
         f_eff = None
 
-    g0_m = _activate_g_from_U(U_sol, spec.use_langmuir, z0, alpha)
-    g_cur_bar = mw @ g0_m
+    g0_b = np.empty((B, n_asu), dtype=np.float64)
+    g_dummy = np.empty(n_asu, dtype=np.float64)
+    for b in range(B):
+        lib.snf_omp_oz_activate_and_bar(
+            _ptr_f64(u_c[b]), _ptr_f64(None), _ptr_f64(mw_one), 1, int(n_asu),
+            int(bool(spec.use_langmuir)), float(z0), float(alpha),
+            _ptr_f64(None), _ptr_f64(g0_b[b]), _ptr_f64(g_dummy),
+        )
+    g_cur = g0_b
 
     step_tape = []
+    rho_sol_b = None
     if spec.use_oz:
         K_steps = max(1, int(spec.n_oz_steps))
         eta = 1.0 if K_steps == 1 else OZ_DAMP
@@ -1303,12 +1358,12 @@ def accel_oz_pauli_forward(spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hb
                 K_tet9 = np.ascontiguousarray(np.concatenate([tk.K0[None], tk.K1, tk.K2], axis=0))
                 tk._snf_K_tet9 = K_tet9
                 tk._snf_K_tet9_conj = np.ascontiguousarray(np.conj(K_tet9))
-            F_hbs = F_hbsol if F_hbsol is not None else np.zeros(tk.K0.shape, dtype=np.complex128)
+            F_hbs_b, rho_sol_b = _extract_pose_fhbs_batch(grid, F_hbsol, m_indices, need_grad, fft_workers)
         else:
             w_frust = w_tcoop = w_nc = beta_sol = 0.0
             tk = None
             K_tet9 = None
-            F_hbs = None
+            F_hbs_b = None
 
         c_bulk = 0.0
         if spec.zero_bulk_offset:
@@ -1316,152 +1371,154 @@ def accel_oz_pauli_forward(spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hb
             if spec.use_tet_oz:
                 c_bulk += w_frust * tk.A_frust_0 + w_tcoop * tk.T_coop_0 + w_nc * tk.sat_nc_0
 
-        dU_cum = np.zeros(n_asu, dtype=np.float64)
-        g_m_cur = g0_m
+        dU_cum = np.zeros((B, n_asu), dtype=np.float64)
+        xi_3d = np.empty((B,) + grid.shape, dtype=np.float64)
+        W_hat = np.tensordot(v_oz, grid.oz_kernels[:spec.n_oz], axes=(0, 0))
         for _s in range(K_steps):
-            g_in_bar = g_cur_bar
+            g_in = g_cur
             if use_cond:
-                xi_asu = f_eff * softplus((g_in_bar / f_eff) - 1.0, beta=4.0)
+                xi_asu = _as_c_f64(f_eff * softplus((g_in / f_eff) - 1.0, beta=4.0))
             else:
-                xi_asu = softplus(g_in_bar - 1.0, beta=4.0)
-            xi_3d = accel_asu_to_full_3d(grid, xi_asu, "omp")
-            F_xi = sp_fft.rfftn(xi_3d, axes=(0, 1, 2), workers=fft_workers)
-
-            psi_xi_3d = sp_fft.irfftn(
-                grid.oz_kernels[:spec.n_oz] * F_xi[None, ...], s=grid.shape, axes=(1, 2, 3), workers=fft_workers
+                xi_asu = _as_c_f64(softplus(g_in - 1.0, beta=4.0))
+            for b in range(B):
+                lib.snf_omp_asu_to_full(_ptr_f64(xi_asu[b]), _ptr_i32(ht["full_to_asu"]), _ptr_f64(xi_3d[b]), int(nvox))
+            F_xi = sp_fft.rfftn(xi_3d, axes=(1, 2, 3), workers=fft_workers)
+            dU_step_3d = np.ascontiguousarray(
+                sp_fft.irfftn(W_hat[None, ...] * F_xi, s=grid.shape, axes=(1, 2, 3), workers=fft_workers),
+                dtype=np.float64,
             )
-            dU_step_3d = np.ascontiguousarray(np.tensordot(v_oz, psi_xi_3d, axes=(0, 0)), dtype=np.float64)
 
             tet_cache = None
             if spec.use_tet_oz:
-                F_hb = beta_sol * F_hbs + vox_mol * F_xi
-                tet9 = np.ascontiguousarray(
-                    sp_fft.irfftn(K_tet9 * F_hb[None, ...], s=grid.shape, axes=(1, 2, 3), workers=fft_workers),
+                F_hb = beta_sol * F_hbs_b + vox_mol * F_xi
+                tet9_b = np.ascontiguousarray(
+                    sp_fft.irfftn(K_tet9[None, ...] * F_hb[:, None, ...], s=grid.shape, axes=(2, 3, 4), workers=fft_workers),
                     dtype=np.float64,
                 )
-                cache4 = np.empty((4, nvox), dtype=np.float64) if need_grad else None
-                lib.snf_omp_tet_oz_fwd(
-                    _ptr_f64(tet9), int(nvox),
-                    float(w_frust), float(w_tcoop), float(w_nc),
-                    float(c_bulk) if spec.zero_bulk_offset else 0.0,
-                    _ptr_f64(dU_step_3d), _ptr_f64(cache4),
-                )
+                cache4_b = np.empty((B, 4, nvox), dtype=np.float64) if need_grad else None
+                for b in range(B):
+                    lib.snf_omp_tet_oz_fwd(
+                        _ptr_f64(tet9_b[b]), int(nvox),
+                        float(w_frust), float(w_tcoop), float(w_nc),
+                        float(c_bulk) if spec.zero_bulk_offset else 0.0,
+                        _ptr_f64(dU_step_3d[b]),
+                        _ptr_f64(cache4_b[b]) if need_grad else _ptr_f64(None),
+                    )
                 if need_grad:
-                    tet_cache = ("omp_tet9", tet9, cache4)
+                    tet_cache = (tet9_b, cache4_b)
             elif spec.zero_bulk_offset:
                 dU_step_3d = dU_step_3d - c_bulk
 
-            dU_step_asu = accel_full_3d_to_asu_mean(grid, dU_step_3d, "omp")
-            dU_cum_next = (1.0 - eta) * dU_cum + eta * dU_step_asu
-            U_tot_next = U_sol + dU_cum_next[None, :]
-            g_m_next = _activate_g_from_U(U_tot_next, spec.use_langmuir, z0, alpha)
-            g_next_bar = mw @ g_m_next
+            dU_step_asu = np.empty((B, n_asu), dtype=np.float64)
+            for b in range(B):
+                lib.snf_omp_full_to_asu_mean(
+                    _ptr_f64(dU_step_3d[b]), _ptr_i32(ht["orbit_offsets"]), _ptr_i32(ht["orbit_order"]),
+                    _ptr_f64(ht["orbit_mult"]), _ptr_f64(dU_step_asu[b]), int(n_asu),
+                )
+            dU_cum_next = _as_c_f64((1.0 - eta) * dU_cum + eta * dU_step_asu)
+            U_tot_next = np.empty((B, n_asu), dtype=np.float64) if need_grad else None
+            g_next = np.empty((B, n_asu), dtype=np.float64)
+            for b in range(B):
+                lib.snf_omp_oz_activate_and_bar(
+                    _ptr_f64(u_c[b]), _ptr_f64(dU_cum_next[b]), _ptr_f64(mw_one), 1, int(n_asu),
+                    int(bool(spec.use_langmuir)), float(z0), float(alpha),
+                    _ptr_f64(U_tot_next[b]) if need_grad else _ptr_f64(None),
+                    _ptr_f64(g_next[b]), _ptr_f64(g_dummy),
+                )
 
             if need_grad:
-                step_tape.append((g_in_bar, psi_xi_3d, tet_cache, U_tot_next, g_m_next))
+                step_tape.append((g_in, F_xi, tet_cache, U_tot_next, g_next))
 
             dU_cum = dU_cum_next
-            g_m_cur = g_m_next
-            g_cur_bar = g_next_bar
+            g_cur = g_next
 
-        g_raw_m = g_m_cur
-        g_raw_bar = g_cur_bar
-    else:
-        g_raw_m = g0_m
-        g_raw_bar = g_cur_bar
-
+    g_raw = g_cur
     cav_cache = None
     if spec.use_pauli_cap:
         K_cav, K_cav_conj, n_cav_bulk = grid.get_cavity_kernel()
         vox_mol = (float(grid.cell.volume) / float(nvox)) * float(grid.n_bulk)
-        g_cav_in = (g_raw_bar / f_eff) if use_cond else g_raw_bar
-        cav_in_3d = accel_asu_to_full_3d(grid, vox_mol * g_cav_in, "omp")
-        n_cav_3d = sp_fft.irfftn(
-            K_cav * sp_fft.rfftn(cav_in_3d, axes=(0, 1, 2), workers=fft_workers),
-            s=grid.shape, axes=(0, 1, 2), workers=fft_workers,
-        )
-        n_cav_asu = accel_full_3d_to_asu_mean(grid, n_cav_3d, "omp")
+        g_cav_in = _as_c_f64((g_raw / f_eff) if use_cond else g_raw)
+        cav_in_3d = np.empty((B,) + grid.shape, dtype=np.float64)
+        for b in range(B):
+            lib.snf_omp_asu_to_full_scaled(
+                _ptr_f64(g_cav_in[b]), float(vox_mol), _ptr_i32(ht["full_to_asu"]), _ptr_f64(cav_in_3d[b]), int(nvox)
+            )
+        n_cav_3d = _as_c_f64(sp_fft.irfftn(
+            K_cav[None, ...] * sp_fft.rfftn(cav_in_3d, axes=(1, 2, 3), workers=fft_workers),
+            s=grid.shape, axes=(1, 2, 3), workers=fft_workers,
+        ))
+        n_cav_asu = np.empty((B, n_asu), dtype=np.float64)
+        for b in range(B):
+            lib.snf_omp_full_to_asu_mean(
+                _ptr_f64(n_cav_3d[b]), _ptr_i32(ht["orbit_offsets"]), _ptr_i32(ht["orbit_order"]),
+                _ptr_f64(ht["orbit_mult"]), _ptr_f64(n_cav_asu[b]), int(n_asu),
+            )
         c_cap_0 = float(softplus(n_cav_bulk - N_CAV_MAX, beta=BETA_CAV))
         D_cav = 1.0 + softplus(n_cav_asu - N_CAV_MAX, beta=BETA_CAV) - c_cap_0
         inv_D = 1.0 / D_cav
-        gO_m = g_raw_m * inv_D[None, :]
-        gO_bar = g_raw_bar * inv_D
+        gO_b = g_raw * inv_D
         if need_grad:
-            cav_cache = (g_raw_m, n_cav_asu, inv_D, K_cav_conj, vox_mol)
+            cav_cache = (g_raw, n_cav_asu, inv_D, K_cav_conj, vox_mol)
     else:
-        gO_m = g_raw_m
-        gO_bar = g_raw_bar
+        gO_b = g_raw
 
-    cond_cache = (s_open, f_eff, g_raw_bar) if (need_grad and use_cond) else None
-    tape = (g0_m, alpha, step_tape, cav_cache, F_hbsol, cond_cache) if need_grad else None
-    return gO_m, gO_bar, tape
+    cond_cache = (s_open, f_eff, g_raw) if (need_grad and use_cond) else None
+    btape = (g0_b, alpha, step_tape, cav_cache, rho_sol_b, cond_cache) if need_grad else None
+    return gO_b, btape
 
 
-def accel_oz_pauli_backward(spec, grid, mw, U_sol, v_oz, w_tet, tape, dL_dgO_m, w_fft: int, backend: str):
-    """Accelerated reverse-mode pullback of `accel_oz_pauli_forward`."""
-    if isinstance(tape, _CudaTapeHandle):
-        lib, ctx = get_grid_cuda_ctx(
-            grid, need_tet=bool(spec.use_oz and spec.use_tet_oz), need_cav=bool(spec.use_pauli_cap)
-        )
-        dg_c = _as_c_f64(dL_dgO_m)
-        dL_dUsol = np.empty_like(U_sol, dtype=np.float64)
-        g_alpha = c_double(0.0)
-        g_voz = np.zeros(spec.n_oz, dtype=np.float64)
-        g_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
-        rc = lib.snf_cuda_oz_pauli_backward(
-            ctx, tape.ptr, _ptr_f64(dg_c),
-            _ptr_f64(dL_dUsol), ctypes.byref(g_alpha), _ptr_f64(g_voz), _ptr_f64(g_wtet),
-        )
-        if rc != 0:
-            raise RuntimeError(f"snf_cuda_oz_pauli_backward failed ({rc})")
-        return dL_dUsol, float(g_alpha.value), g_voz, g_wtet
-
-    # backend == "omp" (or Python tape passed in)
+def _omp_oz_pauli_batch_bwd(spec, grid, U_batch: np.ndarray, v_oz, w_tet, btape, dL_dgO_b: np.ndarray, w_fft: int):
+    """Exact reverse-mode pullback of `_omp_oz_pauli_batch_fwd` for `B` poses."""
     import math
     from scipy import fft as sp_fft
     from scipy.special import expit
     from .field import (
         OZ_DAMP, N_CAV_MAX, BETA_CAV, _COND_SIG_REF, _COND_W0,
-        softplus, _dg_dU_and_dz0,
+        softplus,
     )
 
     lib = ensure_omp_lib()
-    if len(tape) == 6:
-        g0_m, alpha, step_tape, cav_cache, F_hbs, cond_cache = tape
-    else:
-        g0_m, alpha, step_tape, cav_cache, F_hbs = tape
-        cond_cache = None
+    ht = get_grid_host_tables(grid)
+    g0_b, alpha, step_tape, cav_cache, rho_sol_b, cond_cache = btape
+    B, n_asu = U_batch.shape
+    nvox = grid.nvox
 
     use_cond = cond_cache is not None
     if use_cond:
-        s_open, f_eff, g_raw_bar_c = cond_cache
-        dL_df_eff = np.zeros(grid.n_asu, dtype=np.float64)
+        s_open, f_eff, g_raw_c = cond_cache
+        dL_df_eff = np.zeros((B, n_asu), dtype=np.float64)
     else:
-        s_open = f_eff = g_raw_bar_c = dL_df_eff = None
+        s_open = f_eff = g_raw_c = dL_df_eff = None
 
-    n_asu = grid.n_asu
-    nvox = grid.nvox
-    dL_dg_cur = np.asarray(dL_dgO_m, dtype=np.float64)
-
+    dL_dg_cur = _as_c_f64(dL_dgO_b)
     if spec.use_pauli_cap and cav_cache is not None:
-        g_raw_m, n_cav_asu, inv_D, K_cav_conj, vox_mol_c = cav_cache
-        dL_dgraw_m = dL_dg_cur * inv_D[None, :]
-        dL_dDcav = -np.sum(dL_dg_cur * g_raw_m, axis=0) * (inv_D * inv_D)
-        dL_dncav_asu = dL_dDcav * expit(BETA_CAV * (n_cav_asu - N_CAV_MAX))
-        dL_dncav_3d = accel_asu_to_full_3d(grid, dL_dncav_asu / grid.orbit_mult, "omp")
-        dL_dgraw_3d = vox_mol_c * sp_fft.irfftn(
-            K_cav_conj * sp_fft.rfftn(dL_dncav_3d, axes=(0, 1, 2), workers=w_fft),
-            s=grid.shape, axes=(0, 1, 2), workers=w_fft,
-        )
-        dL_dgcav_bar = accel_full_3d_to_asu_grad(grid, dL_dgraw_3d, "omp")
+        g_raw, n_cav_asu, inv_D, K_cav_conj, vox_mol_c = cav_cache
+        dL_dgraw = dL_dg_cur * inv_D
+        dL_dDcav = -(dL_dg_cur * g_raw) * (inv_D * inv_D)
+        dL_dncav_asu = _as_c_f64(dL_dDcav * expit(BETA_CAV * (n_cav_asu - N_CAV_MAX)) / grid.orbit_mult[None, :])
+        dL_dncav_3d = np.empty((B,) + grid.shape, dtype=np.float64)
+        for b in range(B):
+            lib.snf_omp_asu_to_full(
+                _ptr_f64(dL_dncav_asu[b]), _ptr_i32(ht["full_to_asu"]), _ptr_f64(dL_dncav_3d[b]), int(nvox)
+            )
+        dL_dgraw_3d = _as_c_f64(vox_mol_c * sp_fft.irfftn(
+            K_cav_conj[None, ...] * sp_fft.rfftn(dL_dncav_3d, axes=(1, 2, 3), workers=w_fft),
+            s=grid.shape, axes=(1, 2, 3), workers=w_fft,
+        ))
+        dL_dgcav = np.empty((B, n_asu), dtype=np.float64)
+        for b in range(B):
+            lib.snf_omp_full_to_asu_grad(
+                _ptr_f64(dL_dgraw_3d[b]), _ptr_i32(ht["orbit_offsets"]), _ptr_i32(ht["orbit_order"]),
+                _ptr_f64(dL_dgcav[b]), int(n_asu),
+            )
         if use_cond:
-            dL_dgraw_bar = dL_dgcav_bar / f_eff
-            dL_df_eff += -dL_dgcav_bar * (g_raw_bar_c / (f_eff * f_eff))
+            dL_dgraw_add = dL_dgcav / f_eff
+            dL_df_eff += -dL_dgcav * (g_raw_c / (f_eff * f_eff))
         else:
-            dL_dgraw_bar = dL_dgcav_bar
-        dL_dg_cur = dL_dgraw_m + np.outer(mw, dL_dgraw_bar)
+            dL_dgraw_add = dL_dgcav
+        dL_dg_cur = _as_c_f64(dL_dgraw + dL_dgraw_add)
 
-    dL_dUsol = np.zeros_like(U_sol, dtype=np.float64)
+    dL_dUsol = np.zeros_like(U_batch, dtype=np.float64)
     grad_logit_alpha = 0.0
     grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
     grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
@@ -1483,85 +1540,347 @@ def accel_oz_pauli_backward(spec, grid, mw, U_sol, v_oz, w_tet, tape, dL_dgO_m, 
                 tk._snf_K_tet9 = K_tet9
                 K_tet9_conj = np.ascontiguousarray(np.conj(K_tet9))
                 tk._snf_K_tet9_conj = K_tet9_conj
-            rho_sol_3d = (
-                sp_fft.irfftn(F_hbs, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
-                if F_hbs is not None else None
-            )
         else:
             w_frust = w_tcoop = w_nc = dsig_bsol = 0.0
             tk = None
             K_tet9_conj = None
-            rho_sol_3d = None
 
-        dL_ddU_cum_next = np.zeros(n_asu, dtype=np.float64)
+        n2_g = int(grid.shape[2])
+        w_rfft = np.full(n2_g // 2 + 1, 2.0 / float(nvox), dtype=np.float64)
+        w_rfft[0] = 1.0 / float(nvox)
+        if n2_g % 2 == 0:
+            w_rfft[-1] = 1.0 / float(nvox)
+
+        dL_ddU_cum_next = np.zeros((B, n_asu), dtype=np.float64)
+        G3 = np.empty((B,) + grid.shape, dtype=np.float64)
         for s in range(K_steps - 1, -1, -1):
-            g_in_bar, psi_xi_3d, tet_cache, U_tot_s, g_m_s = step_tape[s]
-            dg_dU, dg_dz = _dg_dU_and_dz0(g_m_s, U_tot_s, spec.use_langmuir, alpha)
-            dL_dUtot_s = dL_dg_cur * dg_dU
-            if spec.use_langmuir:
-                grad_logit_alpha += float(np.sum(dL_dg_cur * dg_dz))
-            dL_dUsol += dL_dUtot_s
+            g_in, F_xi, tet_cache, U_tot_s, g_m_s = step_tape[s]
+            dL_dg_c = _as_c_f64(dL_dg_cur)
+            gm_c = _as_c_f64(g_m_s)
+            ut_c = _as_c_f64(U_tot_s)
+            dL_ddU_step_asu = np.empty((B, n_asu), dtype=np.float64)
+            dL_ddU_cum_prev = np.empty((B, n_asu), dtype=np.float64)
+            for b in range(B):
+                g_al_s = lib.snf_omp_oz_bwd_act(
+                    _ptr_f64(dL_dg_c[b]), _ptr_f64(gm_c[b]), _ptr_f64(ut_c[b]), _ptr_f64(dL_ddU_cum_next[b]),
+                    1, int(n_asu), int(bool(spec.use_langmuir)), float(alpha), float(eta),
+                    _ptr_f64(dL_dUsol[b]), _ptr_f64(dL_ddU_step_asu[b]), _ptr_f64(dL_ddU_cum_prev[b]),
+                )
+                if spec.use_langmuir:
+                    grad_logit_alpha += float(g_al_s)
 
-            dL_ddU_cum_s = dL_ddU_cum_next + np.sum(dL_dUtot_s, axis=0)
-            dL_ddU_step_asu = eta * dL_ddU_cum_s
-            dL_ddU_cum_prev = (1.0 - eta) * dL_ddU_cum_s
-
-            G3 = _as_c_f64(accel_asu_to_full_3d(grid, dL_ddU_step_asu / grid.orbit_mult, "omp"))
+            step_div = _as_c_f64(dL_ddU_step_asu / grid.orbit_mult[None, :])
+            for b in range(B):
+                lib.snf_omp_asu_to_full(_ptr_f64(step_div[b]), _ptr_i32(ht["full_to_asu"]), _ptr_f64(G3[b]), int(nvox))
             sum_G3 = float(np.sum(G3)) if spec.zero_bulk_offset else 0.0
 
-            for q in range(spec.n_oz):
-                grad_voz[q] += float(np.sum(G3 * psi_xi_3d[q]))
-                if spec.zero_bulk_offset:
-                    grad_voz[q] -= sum_G3 * xi_bulk * float(grid.oz_dc[q])
+            F_G3 = sp_fft.rfftn(G3, axes=(1, 2, 3), workers=w_fft)
+            re_prod = np.sum(F_G3.real * F_xi.real + F_G3.imag * F_xi.imag, axis=0)
+            grad_voz += np.tensordot(
+                grid.oz_kernels[:spec.n_oz], re_prod * w_rfft[None, None, :], axes=((1, 2, 3), (0, 1, 2))
+            )
+            if spec.zero_bulk_offset:
+                grad_voz -= sum_G3 * xi_bulk * grid.oz_dc[:spec.n_oz]
 
-            F_G3 = sp_fft.rfftn(G3, axes=(0, 1, 2), workers=w_fft)
-            dL_dxi_3d = sp_fft.irfftn(W_hat * F_G3, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+            dL_dxi_3d = sp_fft.irfftn(W_hat[None, ...] * F_G3, s=grid.shape, axes=(1, 2, 3), workers=w_fft)
 
             if spec.use_tet_oz:
-                _, tet9, cache4 = tet_cache
-                dG_tet9 = np.empty((9,) + grid.shape, dtype=np.float64)
+                tet9_b, cache4_b = tet_cache
+                dG_tet9 = np.empty((B, 9) + grid.shape, dtype=np.float64)
                 gw3 = np.zeros(3, dtype=np.float64)
-                lib.snf_omp_tet_oz_bwd(
-                    _ptr_f64(G3), _ptr_f64(tet9), _ptr_f64(cache4), int(nvox),
-                    float(w_frust), float(w_tcoop), float(w_nc),
-                    _ptr_f64(dG_tet9), _ptr_f64(gw3),
-                )
+                for b in range(B):
+                    gw3_b = np.zeros(3, dtype=np.float64)
+                    lib.snf_omp_tet_oz_bwd(
+                        _ptr_f64(G3[b]), _ptr_f64(tet9_b[b]), _ptr_f64(cache4_b[b]), int(nvox),
+                        float(w_frust), float(w_tcoop), float(w_nc),
+                        _ptr_f64(dG_tet9[b]), _ptr_f64(gw3_b),
+                    )
+                    gw3 += gw3_b
                 grad_wtet[0] += gw3[0] - (sum_G3 * tk.A_frust_0 if spec.zero_bulk_offset else 0.0)
                 grad_wtet[1] += gw3[1] - (sum_G3 * tk.T_coop_0 if spec.zero_bulk_offset else 0.0)
                 grad_wtet[2] += gw3[2] - (sum_G3 * tk.sat_nc_0 if spec.zero_bulk_offset else 0.0)
 
-                F_dG9 = sp_fft.rfftn(dG_tet9, axes=(1, 2, 3), workers=w_fft)
-                F_adj_hb = np.sum(K_tet9_conj * F_dG9, axis=0)
-                dL_drho_hb_3d = sp_fft.irfftn(F_adj_hb, s=grid.shape, axes=(0, 1, 2), workers=w_fft)
+                F_dG9 = sp_fft.rfftn(dG_tet9, axes=(2, 3, 4), workers=w_fft)
+                F_adj_hb = np.sum(K_tet9_conj[None, ...] * F_dG9, axis=1)
+                dL_drho_hb_3d = sp_fft.irfftn(F_adj_hb, s=grid.shape, axes=(1, 2, 3), workers=w_fft)
                 dL_dxi_3d = dL_dxi_3d + vox_mol * dL_drho_hb_3d
-                if rho_sol_3d is not None:
-                    grad_wtet[3] += dsig_bsol * float(np.sum(dL_drho_hb_3d * rho_sol_3d))
+                if rho_sol_b is not None:
+                    grad_wtet[3] += dsig_bsol * float(np.sum(dL_drho_hb_3d * rho_sol_b))
 
-            dL_dxi_asu = accel_full_3d_to_asu_grad(grid, dL_dxi_3d, "omp")
+            dL_dxi_c = _as_c_f64(dL_dxi_3d)
+            dL_dxi_asu = np.empty((B, n_asu), dtype=np.float64)
+            for b in range(B):
+                lib.snf_omp_full_to_asu_grad(
+                    _ptr_f64(dL_dxi_c[b]), _ptr_i32(ht["orbit_offsets"]), _ptr_i32(ht["orbit_order"]),
+                    _ptr_f64(dL_dxi_asu[b]), int(n_asu),
+                )
             if use_cond:
-                g_cond_s = g_in_bar / f_eff
+                g_cond_s = g_in / f_eff
                 sig4 = expit(4.0 * (g_cond_s - 1.0))
                 sp_s = softplus(g_cond_s - 1.0, beta=4.0)
-                dL_dg_in_bar = dL_dxi_asu * sig4
+                dL_dg_cur = dL_dxi_asu * sig4
                 dL_df_eff += dL_dxi_asu * (sp_s - sig4 * g_cond_s)
             else:
-                dL_dg_in_bar = dL_dxi_asu * expit(4.0 * (g_in_bar - 1.0))
-            dL_dg_cur = np.outer(mw, dL_dg_in_bar)
+                dL_dg_cur = dL_dxi_asu * expit(4.0 * (g_in - 1.0))
             dL_ddU_cum_next = dL_ddU_cum_prev
 
-    dg0_dU, dg0_dz = _dg_dU_and_dz0(g0_m, U_sol, spec.use_langmuir, alpha)
-    dL_dUsol += dL_dg_cur * dg0_dU
-    if spec.use_langmuir:
-        grad_logit_alpha += float(np.sum(dL_dg_cur * dg0_dz))
+    dL_dg0_c = _as_c_f64(dL_dg_cur)
+    g0_c = _as_c_f64(g0_b)
+    usol_c = _as_c_f64(U_batch)
+    for b in range(B):
+        g_al_0 = lib.snf_omp_oz_bwd_act(
+            _ptr_f64(dL_dg0_c[b]), _ptr_f64(g0_c[b]), _ptr_f64(usol_c[b]), _ptr_f64(None),
+            1, int(n_asu), int(bool(spec.use_langmuir)), float(alpha), 0.0,
+            _ptr_f64(dL_dUsol[b]), _ptr_f64(None), _ptr_f64(None),
+        )
+        if spec.use_langmuir:
+            grad_logit_alpha += float(g_al_0)
 
     if use_cond:
-        u_pos = np.maximum(U_sol, 0.0)
+        u_pos = np.maximum(U_batch, 0.0)
         u2 = u_pos * u_pos
         dpsi_dU = u_pos * (u2 + 2.0) / ((u2 + 1.0) * np.sqrt(u2 + 1.0))
         gamma_f = 0.85 / (_COND_SIG_REF * _COND_W0)
-        dL_dUsol += (-gamma_f * dL_df_eff)[None, :] * (mw[:, None] * s_open * (1.0 - s_open) * dpsi_dU)
+        dL_dUsol += (-gamma_f * dL_df_eff) * (s_open * (1.0 - s_open) * dpsi_dU)
 
     return dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet
+
+
+def accel_oz_pauli_forward(spec, grid, U_sol, mw, logit_alpha, v_oz, w_tet, F_hbsol,
+                           need_grad: bool, fft_workers: int, backend: str):
+    """Accelerated pose-pure radial + tetrahedral OZ + conditional + Rosenfeld Pauli cap forward pass."""
+    from .field import _dedup_pose_groups
+
+    u_c = _as_c_f64(U_sol)
+    mw_c = _as_c_f64(mw)
+    M, n_asu = u_c.shape
+
+    if backend == "cuda":
+        need_tet = bool(spec.use_oz and spec.use_tet_oz)
+        need_cav = bool(spec.use_pauli_cap)
+        lib, ctx = get_grid_cuda_ctx(grid, need_tet=need_tet, need_cav=need_cav)
+
+        mw_one = np.array([1.0], dtype=np.float64)
+        voz_c = _as_c_f64(v_oz) if (spec.use_oz and v_oz is not None) else None
+        wtet_c = _as_c_f64(w_tet) if (need_tet and w_tet is not None) else None
+        gO_m = np.empty((M, n_asu), dtype=np.float64)
+        g_dummy = np.empty(n_asu, dtype=np.float64)
+
+        if need_grad and M == 1:
+            fhbs_v = _cuda_pose_fhbs_view(grid, F_hbsol, 0, need_tet)
+            tape_ptr = c_void_p(0)
+            rc = lib.snf_cuda_oz_pauli_forward(
+                ctx, 1, _ptr_f64(u_c[0]), _ptr_f64(mw_one),
+                int(bool(spec.use_langmuir)), float(logit_alpha) if logit_alpha is not None else 0.0,
+                int(bool(spec.use_oz)), int(spec.n_oz), int(max(1, spec.n_oz_steps)) if spec.use_oz else 0,
+                _ptr_f64(voz_c),
+                int(need_tet), _ptr_f64(wtet_c), _ptr_f64(fhbs_v),
+                int(bool(spec.zero_bulk_offset)),
+                int(bool(getattr(spec, "use_cond_oz", False))),
+                int(need_cav), 1,
+                _ptr_f64(gO_m[0]), _ptr_f64(g_dummy),
+                ctypes.byref(tape_ptr),
+            )
+            if rc != 0:
+                raise RuntimeError(f"snf_cuda_oz_pauli_forward failed ({rc})")
+            tape = _CudaTapeHandle(lib, "snf_cuda_oz_tape_destroy", int(tape_ptr.value or 0))
+            return gO_m, mw_c @ gO_m, tape
+
+        reps, groups = _dedup_pose_groups(u_c, F_hbsol, need_tet)
+        g_rep = np.empty(n_asu, dtype=np.float64)
+        for g_idx, r in enumerate(reps):
+            fhbs_v = _cuda_pose_fhbs_view(grid, F_hbsol, r, need_tet)
+            tape_ptr = c_void_p(0)
+            rc = lib.snf_cuda_oz_pauli_forward(
+                ctx, 1, _ptr_f64(u_c[r]), _ptr_f64(mw_one),
+                int(bool(spec.use_langmuir)), float(logit_alpha) if logit_alpha is not None else 0.0,
+                int(bool(spec.use_oz)), int(spec.n_oz), int(max(1, spec.n_oz_steps)) if spec.use_oz else 0,
+                _ptr_f64(voz_c),
+                int(need_tet), _ptr_f64(wtet_c), _ptr_f64(fhbs_v),
+                int(bool(spec.zero_bulk_offset)),
+                int(bool(getattr(spec, "use_cond_oz", False))),
+                int(need_cav), 0,
+                _ptr_f64(g_rep), _ptr_f64(g_dummy),
+                ctypes.byref(tape_ptr),
+            )
+            if rc != 0:
+                raise RuntimeError(f"snf_cuda_oz_pauli_forward failed ({rc})")
+            for m_dst in groups[g_idx]:
+                gO_m[m_dst] = g_rep
+
+        tape = ("cuda_ckpt", logit_alpha, F_hbsol) if need_grad else None
+        return gO_m, mw_c @ gO_m, tape
+
+    # backend == "omp"
+    has_tet = bool(spec.use_oz and spec.use_tet_oz)
+    chunk = 4 if has_tet else 8
+    direct_cap = 4 if has_tet else 32
+    if not need_grad:
+        reps, groups = _dedup_pose_groups(u_c, F_hbsol, has_tet)
+        gO_m = np.empty((M, n_asu), dtype=np.float64)
+        for i0 in range(0, len(reps), chunk):
+            sub_reps = np.asarray(reps[i0:i0 + chunk], dtype=np.intp)
+            gO_sub, _ = _omp_oz_pauli_batch_fwd(
+                spec, grid, u_c[sub_reps], logit_alpha, v_oz, w_tet, F_hbsol, sub_reps, False, fft_workers
+            )
+            for loc_i, g_idx in enumerate(range(i0, i0 + len(sub_reps))):
+                for m_dst in groups[g_idx]:
+                    gO_m[m_dst] = gO_sub[loc_i]
+        return gO_m, mw_c @ gO_m, None
+
+    if M <= direct_cap:
+        idx_all = np.arange(M, dtype=np.intp)
+        gO_m, btape = _omp_oz_pauli_batch_fwd(
+            spec, grid, u_c, logit_alpha, v_oz, w_tet, F_hbsol, idx_all, True, fft_workers
+        )
+        return gO_m, mw_c @ gO_m, ("omp_direct", btape)
+
+    gO_m = np.empty((M, n_asu), dtype=np.float64)
+    for m0 in range(0, M, chunk):
+        m1 = min(m0 + chunk, M)
+        idx_c = np.arange(m0, m1, dtype=np.intp)
+        gO_m[m0:m1], _ = _omp_oz_pauli_batch_fwd(
+            spec, grid, u_c[m0:m1], logit_alpha, v_oz, w_tet, F_hbsol, idx_c, False, fft_workers
+        )
+    return gO_m, mw_c @ gO_m, ("omp_ckpt", logit_alpha, F_hbsol, chunk)
+
+
+def accel_oz_pauli_backward(spec, grid, mw, U_sol, v_oz, w_tet, tape, dL_dgO_m, w_fft: int, backend: str):
+    """Accelerated reverse-mode pullback of pose-pure `accel_oz_pauli_forward`."""
+    u_c = _as_c_f64(U_sol)
+    dg_c = _as_c_f64(dL_dgO_m)
+    M, n_asu = u_c.shape
+
+    if isinstance(tape, _CudaTapeHandle):
+        lib, ctx = get_grid_cuda_ctx(
+            grid, need_tet=bool(spec.use_oz and spec.use_tet_oz), need_cav=bool(spec.use_pauli_cap)
+        )
+        dL_dUsol = np.empty_like(u_c, dtype=np.float64)
+        g_alpha = c_double(0.0)
+        g_voz = np.zeros(spec.n_oz, dtype=np.float64)
+        g_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
+        rc = lib.snf_cuda_oz_pauli_backward(
+            ctx, tape.ptr, _ptr_f64(dg_c),
+            _ptr_f64(dL_dUsol), ctypes.byref(g_alpha), _ptr_f64(g_voz), _ptr_f64(g_wtet),
+        )
+        tape.release_after_use()
+        if rc != 0:
+            raise RuntimeError(f"snf_cuda_oz_pauli_backward failed ({rc})")
+        return dL_dUsol, float(g_alpha.value), g_voz, g_wtet
+
+    if isinstance(tape, tuple) and tape[0] == "cuda_ckpt":
+        _, logit_alpha, F_hbsol = tape
+        need_tet = bool(spec.use_oz and spec.use_tet_oz)
+        need_cav = bool(spec.use_pauli_cap)
+        lib, ctx = get_grid_cuda_ctx(grid, need_tet=need_tet, need_cav=need_cav)
+        mw_one = np.array([1.0], dtype=np.float64)
+        voz_c = _as_c_f64(v_oz) if (spec.use_oz and v_oz is not None) else None
+        wtet_c = _as_c_f64(w_tet) if (need_tet and w_tet is not None) else None
+
+        dL_dUsol = np.empty((M, n_asu), dtype=np.float64)
+        grad_logit_alpha = 0.0
+        grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
+        grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
+        g_tmp = np.empty(n_asu, dtype=np.float64)
+        g_dummy = np.empty(n_asu, dtype=np.float64)
+
+        for m in range(M):
+            fhbs_v = _cuda_pose_fhbs_view(grid, F_hbsol, m, need_tet)
+            tape_ptr = c_void_p(0)
+            rc_f = lib.snf_cuda_oz_pauli_forward(
+                ctx, 1, _ptr_f64(u_c[m]), _ptr_f64(mw_one),
+                int(bool(spec.use_langmuir)), float(logit_alpha) if logit_alpha is not None else 0.0,
+                int(bool(spec.use_oz)), int(spec.n_oz), int(max(1, spec.n_oz_steps)) if spec.use_oz else 0,
+                _ptr_f64(voz_c),
+                int(need_tet), _ptr_f64(wtet_c), _ptr_f64(fhbs_v),
+                int(bool(spec.zero_bulk_offset)),
+                int(bool(getattr(spec, "use_cond_oz", False))),
+                int(need_cav), 1,
+                _ptr_f64(g_tmp), _ptr_f64(g_dummy),
+                ctypes.byref(tape_ptr),
+            )
+            if rc_f != 0:
+                raise RuntimeError(f"snf_cuda_oz_pauli_forward ckpt failed ({rc_f})")
+            th = _CudaTapeHandle(lib, "snf_cuda_oz_tape_destroy", int(tape_ptr.value or 0))
+            ga_m = c_double(0.0)
+            gv_m = np.zeros(spec.n_oz, dtype=np.float64)
+            gw_m = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
+            rc_b = lib.snf_cuda_oz_pauli_backward(
+                ctx, th.ptr, _ptr_f64(dg_c[m]),
+                _ptr_f64(dL_dUsol[m]), ctypes.byref(ga_m), _ptr_f64(gv_m), _ptr_f64(gw_m),
+            )
+            th.release_after_use()
+            if rc_b != 0:
+                raise RuntimeError(f"snf_cuda_oz_pauli_backward ckpt failed ({rc_b})")
+            grad_logit_alpha += float(ga_m.value)
+            grad_voz += gv_m
+            if grad_wtet is not None and gw_m is not None:
+                grad_wtet += gw_m
+
+        return dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet
+
+    # backend == "omp"
+    if isinstance(tape, tuple) and tape[0] == "omp_direct":
+        return _omp_oz_pauli_batch_bwd(spec, grid, u_c, v_oz, w_tet, tape[1], dg_c, w_fft)
+
+    _, logit_alpha, F_hbsol, chunk = tape
+    dL_dUsol = np.empty_like(u_c, dtype=np.float64)
+    grad_logit_alpha = 0.0
+    grad_voz = np.zeros(spec.n_oz, dtype=np.float64)
+    grad_wtet = np.zeros(4, dtype=np.float64) if spec.use_tet_oz else None
+
+    for m0 in range(0, M, chunk):
+        m1 = min(m0 + chunk, M)
+        idx_c = np.arange(m0, m1, dtype=np.intp)
+        _, btape = _omp_oz_pauli_batch_fwd(
+            spec, grid, u_c[m0:m1], logit_alpha, v_oz, w_tet, F_hbsol, idx_c, True, w_fft
+        )
+        du_c, ga_c, gv_c, gw_c = _omp_oz_pauli_batch_bwd(
+            spec, grid, u_c[m0:m1], v_oz, w_tet, btape, dg_c[m0:m1], w_fft
+        )
+        dL_dUsol[m0:m1] = du_c
+        grad_logit_alpha += ga_c
+        grad_voz += gv_c
+        if grad_wtet is not None and gw_c is not None:
+            grad_wtet += gw_c
+
+    return dL_dUsol, grad_logit_alpha, grad_voz, grad_wtet
+
+
+def accel_omp_gemv_fwd(mat_2d, vec_f64, n_cols: int = None):
+    """Multi-threaded OpenMP matrix-vector product `mat_2d[:, :n_cols] @ vec_f64` -> `float64[n_rows]`."""
+    lib = ensure_omp_lib()
+    n_rows, stride = mat_2d.shape
+    nc = int(stride if n_cols is None else n_cols)
+    x_c = _as_c_f64(vec_f64)
+    y_out = np.empty(n_rows, dtype=np.float64)
+    if mat_2d.dtype == np.float32 and mat_2d.flags["C_CONTIGUOUS"]:
+        lib.snf_omp_gemv_f32_fwd(_ptr_f32(mat_2d), _ptr_f64(x_c), int(n_rows), nc, int(stride), _ptr_f64(y_out))
+        return y_out
+    if mat_2d.dtype == np.float64 and mat_2d.flags["C_CONTIGUOUS"]:
+        lib.snf_omp_gemv_f64_fwd(_ptr_f64(mat_2d), _ptr_f64(x_c), int(n_rows), nc, int(stride), _ptr_f64(y_out))
+        return y_out
+    m_c = np.ascontiguousarray(mat_2d[:, :nc], dtype=np.float64)
+    lib.snf_omp_gemv_f64_fwd(_ptr_f64(m_c), _ptr_f64(x_c), int(n_rows), nc, nc, _ptr_f64(y_out))
+    return y_out
+
+
+def accel_omp_gemv_bwd(dvec_f64, mat_2d, n_cols: int = None):
+    """Multi-threaded OpenMP adjoint vector-matrix product `dvec_f64 @ mat_2d[:, :n_cols]` -> `float64[n_cols]`."""
+    lib = ensure_omp_lib()
+    n_rows, stride = mat_2d.shape
+    nc = int(stride if n_cols is None else n_cols)
+    dy_c = _as_c_f64(dvec_f64)
+    dx_out = np.zeros(nc, dtype=np.float64)
+    if mat_2d.dtype == np.float32 and mat_2d.flags["C_CONTIGUOUS"]:
+        lib.snf_omp_gemv_f32_bwd(_ptr_f64(dy_c), _ptr_f32(mat_2d), int(n_rows), nc, int(stride), _ptr_f64(dx_out))
+        return dx_out
+    if mat_2d.dtype == np.float64 and mat_2d.flags["C_CONTIGUOUS"]:
+        lib.snf_omp_gemv_f64_bwd(_ptr_f64(dy_c), _ptr_f64(mat_2d), int(n_rows), nc, int(stride), _ptr_f64(dx_out))
+        return dx_out
+    m_c = np.ascontiguousarray(mat_2d[:, :nc], dtype=np.float64)
+    lib.snf_omp_gemv_f64_bwd(_ptr_f64(dy_c), _ptr_f64(m_c), int(n_rows), nc, nc, _ptr_f64(dx_out))
+    return dx_out
 
 
 def accel_multib_render_and_pullback(renderer, gO_m, gH_m, mw, z_raw_m, scale_k: float,
@@ -1577,7 +1896,11 @@ def accel_multib_render_and_pullback(renderer, gO_m, gH_m, mw, z_raw_m, scale_k:
     use_hpol = gH_m is not None
     w_fft = renderer.fft_workers
 
-    collapse_m = (z_raw_m.shape[0] == 1) and (M > 1)
+    z_in_arr = np.asarray(z_raw_m, dtype=np.float64)
+    b_intr_arr = np.maximum(np.asarray(b_intr_asu, dtype=np.float64), 0.0) if b_intr_asu is not None else None
+    b_intr_2d_multi = (b_intr_arr is not None and b_intr_arr.ndim == 2 and b_intr_arr.shape[0] > 1)
+
+    collapse_m = (z_in_arr.shape[0] == 1) and (M > 1) and (not b_intr_2d_multi)
     if collapse_m:
         gO_eff = _as_c_f64((mw @ gO_m)[None, :])
         gH_eff = _as_c_f64((mw @ gH_m)[None, :]) if use_hpol else None
@@ -1589,14 +1912,14 @@ def accel_multib_render_and_pullback(renderer, gO_m, gH_m, mw, z_raw_m, scale_k:
         mw_eff = _as_c_f64(mw)
         M_eff = M
 
-    if b_intr_asu is not None:
-        b_ext = np.exp(np.clip(np.asarray(z_raw_m, dtype=np.float64), -30.0, 20.0))
-        b_intr_row = np.maximum(np.asarray(b_intr_asu, dtype=np.float64), 0.0)[None, :]
-        b_tot = np.maximum(b_ext + b_intr_row, 1e-12)
+    if b_intr_arr is not None:
+        b_ext = np.exp(np.clip(z_in_arr, -30.0, 20.0))
+        b_intr_bcast = b_intr_arr[None, :] if b_intr_arr.ndim == 1 else b_intr_arr
+        b_tot = np.broadcast_to(np.maximum(b_ext + b_intr_bcast, 1e-12), (M_eff, n_asu))
         z_eff_raw = _as_c_f64(np.log(b_tot))
     else:
         b_ext = b_tot = None
-        z_eff_raw = _as_c_f64(z_raw_m)
+        z_eff_raw = _as_c_f64(np.broadcast_to(z_in_arr, (M_eff, n_asu)))
 
     if backend == "cuda":
         lib, ctx = get_grid_cuda_ctx(grid)
@@ -1632,11 +1955,18 @@ def accel_multib_render_and_pullback(renderer, gO_m, gH_m, mw, z_raw_m, scale_k:
             if rc_b != 0:
                 raise RuntimeError(f"snf_cuda_multib_backward failed ({rc_b})")
 
-            if b_intr_asu is not None:
-                dL_dz_raw = dL_dz_eff_raw * (b_ext / b_tot)
-                dL_dBintr = np.sum(dL_dz_eff_raw / b_tot, axis=0)
+            if b_intr_arr is not None:
+                dz_full = dL_dz_eff_raw * (b_ext / b_tot)
+                dL_dz_raw = np.sum(dz_full, axis=0, keepdims=True) if (z_in_arr.shape[0] == 1 and M_eff > 1) else dz_full
+                db_full = dL_dz_eff_raw / b_tot
+                if b_intr_arr.ndim == 1:
+                    dL_dBintr = np.sum(db_full, axis=0)
+                elif b_intr_arr.shape[0] == 1 and M_eff > 1:
+                    dL_dBintr = np.sum(db_full, axis=0, keepdims=True)
+                else:
+                    dL_dBintr = db_full
             else:
-                dL_dz_raw = dL_dz_eff_raw
+                dL_dz_raw = np.sum(dL_dz_eff_raw, axis=0, keepdims=True) if (z_in_arr.shape[0] == 1 and M_eff > 1) else dL_dz_eff_raw
                 dL_dBintr = np.zeros(n_asu, dtype=np.float64)
 
             if collapse_m:
@@ -1741,11 +2071,18 @@ def accel_multib_render_and_pullback(renderer, gO_m, gH_m, mw, z_raw_m, scale_k:
             _ptr_f64(dL_dgO_eff), _ptr_f64(dL_dgH_eff), _ptr_f64(dL_dz_eff_raw),
         )
 
-        if b_intr_asu is not None:
-            dL_dz_raw = dL_dz_eff_raw * (b_ext / b_tot)
-            dL_dBintr = np.sum(dL_dz_eff_raw / b_tot, axis=0)
+        if b_intr_arr is not None:
+            dz_full = dL_dz_eff_raw * (b_ext / b_tot)
+            dL_dz_raw = np.sum(dz_full, axis=0, keepdims=True) if (z_in_arr.shape[0] == 1 and M_eff > 1) else dz_full
+            db_full = dL_dz_eff_raw / b_tot
+            if b_intr_arr.ndim == 1:
+                dL_dBintr = np.sum(db_full, axis=0)
+            elif b_intr_arr.shape[0] == 1 and M_eff > 1:
+                dL_dBintr = np.sum(db_full, axis=0, keepdims=True)
+            else:
+                dL_dBintr = db_full
         else:
-            dL_dz_raw = dL_dz_eff_raw
+            dL_dz_raw = np.sum(dL_dz_eff_raw, axis=0, keepdims=True) if (z_in_arr.shape[0] == 1 and M_eff > 1) else dL_dz_eff_raw
             dL_dBintr = np.zeros(n_asu, dtype=np.float64)
 
         if collapse_m:

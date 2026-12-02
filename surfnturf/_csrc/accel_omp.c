@@ -49,6 +49,7 @@
 #define SNF_E_UNIT       0.10
 
 #define SNF_N_BLEVELS    13
+#define SNF_MAX_TYPES    32
 
 static inline double snf_sigmoid(double x) {
     if (x >= 0.0) {
@@ -251,6 +252,14 @@ static void snf_free_cell_list(SnfCellList3D *cl) {
 /* =========================================================================
  * 1. ASUGrid Orbit Gather / Scatter
  * ========================================================================= */
+SNF_EXPORT int snf_omp_is_openmp(void) {
+#ifdef _OPENMP
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 SNF_EXPORT int snf_omp_get_max_threads(void) {
 #ifdef _OPENMP
     return omp_get_max_threads();
@@ -332,6 +341,7 @@ SNF_EXPORT int snf_omp_eval_pmf_tensors(
     float *phi_h_out,      /* [n_asu * 27] or NULL */
     float *steric_h_out    /* [n_asu] or NULL */
 ) {
+    if (n_types < 1 || n_types > SNF_MAX_TYPES) return -2;
     int n_feat = n_types * SNF_N_KNOTS;
     int nhf = 3 * SNF_N_HKNOTS;
     int two_type = (n_types == 2) ? 1 : 0;
@@ -357,7 +367,7 @@ SNF_EXPORT int snf_omp_eval_pmf_tensors(
 #pragma omp parallel for schedule(dynamic, 512)
 #endif
     for (p = 0; p < n_asu; ++p) {
-        double acc_o[13 * SNF_N_KNOTS];
+        double acc_o[SNF_MAX_TYPES * SNF_N_KNOTS];
         double acc_h[3 * SNF_N_HKNOTS];
         for (int j = 0; j < n_feat; ++j) acc_o[j] = 0.0;
         if (include_hpol) {
@@ -466,6 +476,7 @@ SNF_EXPORT int snf_omp_eval_pmf_direct(
     double *lst_out,         /* [n_asu] or NULL */
     double *rh_out           /* [n_asu] or NULL */
 ) {
+    if (n_types < 1 || n_types > SNF_MAX_TYPES) return -2;
     int two_type = (n_types == 2) ? 1 : 0;
     if (n_atoms <= 0) {
         memset(u_out, 0, (size_t)n_asu * sizeof(double));
@@ -990,12 +1001,16 @@ SNF_EXPORT int snf_omp_eval_mobility(
                             double d = sqrt(d2);
                             if (d <= 5.20) {
                                 double bi = sb_hv[a];
+                                double b_cl = (bi > 2.0) ? bi : 2.0;
+                                double inv_b = 20.0 / (b_cl + 10.0);
+                                double s_stiff = (spol_hv[a] ? 2.0 : 1.0) * (inv_b * inv_b);
+
                                 double dm24 = (d > 2.4) ? (d - 2.4) : 0.0;
-                                double w_c = exp(-dm24 / 0.65) * snf_sigmoid((3.8 - d) / 0.30);
+                                double w_c = exp(-dm24 / 0.65) * snf_sigmoid((3.8 - d) / 0.30) * s_stiff;
                                 w_sum += w_c;
                                 wb_sum += w_c * bi;
 
-                                double w_tb = snf_sigmoid((3.2 - d) / 0.18);
+                                double w_tb = snf_sigmoid((3.2 - d) / 0.18) * s_stiff;
                                 wtb_sum += w_tb;
                                 wbtb_sum += w_tb * bi;
 
@@ -1495,4 +1510,216 @@ SNF_EXPORT void snf_omp_tet_oz_bwd(
     grad_wtet3_out[1] += g1;
     grad_wtet3_out[2] += g2;
 }
+
+/* =========================================================================
+ * 12. Fused OpenMP OZ Activation/Pullback & Feature GEMV Kernels
+ * ========================================================================= */
+SNF_EXPORT void snf_omp_oz_cond_open(
+    const double *U_sol,  /* [M * n_asu] */
+    const double *mw,     /* [M] */
+    int M, int64_t n_asu,
+    double sig_ref,
+    double *s_open_out,   /* [M * n_asu] */
+    double *f_eff_out     /* [n_asu] */
+) {
+    int64_t p;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (p = 0; p < n_asu; ++p) {
+        double f_acc = 0.0;
+        for (int m = 0; m < M; ++m) {
+            int64_t idx = (int64_t)m * n_asu + p;
+            double u = U_sol[idx];
+            double up = (u > 0.0) ? u : 0.0;
+            double psi = (up * up) / sqrt(up * up + 1.0);
+            double s = snf_sigmoid((4.0 - psi) / 0.75);
+            s_open_out[idx] = s;
+            f_acc += mw[m] * s;
+        }
+        f_eff_out[p] = 0.15 + 0.85 * (f_acc / sig_ref);
+    }
+}
+
+SNF_EXPORT void snf_omp_oz_activate_and_bar(
+    const double *U_sol,     /* [M * n_asu] */
+    const double *dU_cum,    /* [n_asu] or NULL */
+    const double *mw,        /* [M] */
+    int M, int64_t n_asu,
+    int use_langmuir, double z0, double alpha,
+    double *U_tot_out,       /* [M * n_asu] or NULL */
+    double *g_m_out,         /* [M * n_asu] */
+    double *g_bar_out        /* [n_asu] */
+) {
+    int64_t p;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (p = 0; p < n_asu; ++p) {
+        double du = dU_cum ? dU_cum[p] : 0.0;
+        double gbar = 0.0;
+        for (int m = 0; m < M; ++m) {
+            int64_t idx = (int64_t)m * n_asu + p;
+            double u = U_sol[idx] + du;
+            if (U_tot_out) U_tot_out[idx] = u;
+            double gm;
+            if (use_langmuir) {
+                gm = snf_sigmoid(z0 - u) / alpha;
+            } else {
+                double u_cl = u;
+                if (u_cl < -4.5) u_cl = -4.5;
+                if (u_cl > 40.0) u_cl = 40.0;
+                gm = exp(-u_cl);
+            }
+            g_m_out[idx] = gm;
+            gbar += mw[m] * gm;
+        }
+        g_bar_out[p] = gbar;
+    }
+}
+
+SNF_EXPORT double snf_omp_oz_bwd_act(
+    const double *dL_dg_cur,      /* [M * n_asu] */
+    const double *g_m,            /* [M * n_asu] */
+    const double *U_tot,          /* [M * n_asu] */
+    const double *dL_ddU_next,    /* [n_asu] or NULL */
+    int M, int64_t n_asu,
+    int use_langmuir, double alpha, double eta,
+    double *dL_dUsol_accum,       /* [M * n_asu] += dL_dUtot */
+    double *dL_ddU_step_out,      /* [n_asu] or NULL */
+    double *dL_ddU_prev_out       /* [n_asu] or NULL */
+) {
+    double g_alpha = 0.0;
+    int64_t p;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:g_alpha)
+#endif
+    for (p = 0; p < n_asu; ++p) {
+        double sum_u = 0.0;
+        for (int m = 0; m < M; ++m) {
+            int64_t idx = (int64_t)m * n_asu + p;
+            double dldg = dL_dg_cur[idx];
+            double gm = g_m[idx];
+            double dg_dU;
+            if (use_langmuir) {
+                double s_arr = alpha * gm;
+                dg_dU = -gm * (1.0 - s_arr);
+                g_alpha += dldg * (gm * (alpha - s_arr));
+            } else {
+                double u = U_tot[idx];
+                dg_dU = (u > -4.5 && u < 40.0) ? (-gm) : 0.0;
+            }
+            double dut = dldg * dg_dU;
+            dL_dUsol_accum[idx] += dut;
+            sum_u += dut;
+        }
+        if (dL_ddU_next && dL_ddU_step_out && dL_ddU_prev_out) {
+            double cum_s = dL_ddU_next[p] + sum_u;
+            dL_ddU_step_out[p] = eta * cum_s;
+            dL_ddU_prev_out[p] = (1.0 - eta) * cum_s;
+        }
+    }
+    return g_alpha;
+}
+
+SNF_EXPORT void snf_omp_gemv_f32_fwd(
+    const float *A, const double *x, int64_t n_rows, int n_cols, int stride_a, double *y
+) {
+    int64_t r;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (r = 0; r < n_rows; ++r) {
+        const float *row = A + r * (int64_t)stride_a;
+        double acc = 0.0;
+        for (int c = 0; c < n_cols; ++c) {
+            acc += (double)row[c] * x[c];
+        }
+        y[r] = acc;
+    }
+}
+
+SNF_EXPORT void snf_omp_gemv_f32_bwd(
+    const double *dy, const float *A, int64_t n_rows, int n_cols, int stride_a, double *dx
+) {
+    for (int c = 0; c < n_cols; ++c) dx[c] = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        double *loc = (double *)calloc((size_t)n_cols, sizeof(double));
+        if (loc) {
+            int64_t r;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (r = 0; r < n_rows; ++r) {
+                double w = dy[r];
+                if (w == 0.0) continue;
+                const float *row = A + r * (int64_t)stride_a;
+                for (int c = 0; c < n_cols; ++c) {
+                    loc[c] += w * (double)row[c];
+                }
+            }
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+            {
+                for (int c = 0; c < n_cols; ++c) dx[c] += loc[c];
+            }
+            free(loc);
+        }
+    }
+}
+
+SNF_EXPORT void snf_omp_gemv_f64_fwd(
+    const double *A, const double *x, int64_t n_rows, int n_cols, int stride_a, double *y
+) {
+    int64_t r;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (r = 0; r < n_rows; ++r) {
+        const double *row = A + r * (int64_t)stride_a;
+        double acc = 0.0;
+        for (int c = 0; c < n_cols; ++c) {
+            acc += row[c] * x[c];
+        }
+        y[r] = acc;
+    }
+}
+
+SNF_EXPORT void snf_omp_gemv_f64_bwd(
+    const double *dy, const double *A, int64_t n_rows, int n_cols, int stride_a, double *dx
+) {
+    for (int c = 0; c < n_cols; ++c) dx[c] = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        double *loc = (double *)calloc((size_t)n_cols, sizeof(double));
+        if (loc) {
+            int64_t r;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (r = 0; r < n_rows; ++r) {
+                double w = dy[r];
+                if (w == 0.0) continue;
+                const double *row = A + r * (int64_t)stride_a;
+                for (int c = 0; c < n_cols; ++c) {
+                    loc[c] += w * row[c];
+                }
+            }
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+            {
+                for (int c = 0; c < n_cols; ++c) dx[c] += loc[c];
+            }
+            free(loc);
+        }
+    }
+}
+
 

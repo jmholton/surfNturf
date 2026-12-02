@@ -8,6 +8,7 @@ import gemmi
 from scipy import fft as sp_fft
 from scipy.optimize import minimize
 
+from .accel import parse_omp_threads
 from .field import (
     RHO_BULK, ASUGrid, DatasetBundle, WaterFieldSpec, load_ensemble, build_asu_features,
     forward_and_grad, smoothness_penalty_and_grad, param_bounds
@@ -75,7 +76,7 @@ def _make_voxel_plus_f000_loss(ds: DatasetBundle, loss_mode: str, lam_f000: floa
     g_mean_targ = (float(target_mean_eA3) / RHO_BULK) if target_mean_eA3 is not None else float(np.dot(w_cell, target))
     lam_f = float(lam_f000)
     lam_h = float(lam_hp)
-    w_fft = max(1, min(8, int(os.environ.get("OMP_NUM_THREADS", "4"))))
+    w_fft = parse_omp_threads(default=4, cap=8)
 
     if lam_h > 0.0:
         B_hp = 8.0 * (math.pi ** 2) * (float(sigma_hp) ** 2)

@@ -331,26 +331,49 @@ def build_open_solvent_envelope(cgrid: CrystalGridOps, pdb_path, r_vdw=2.15, wid
     else:
         st = gemmi.read_structure(str(pdb_path))
         by_alt = {}
-        blank_items = []
-        for ch in st[0]:
+        blank_full_items = []
+        blank_part_by_res = {}
+        for ch_idx, ch in enumerate(st[0]):
             for r in ch:
                 if r.name in ('HOH', 'WAT', 'DOD'):
                     continue
+                r_key = (ch_idx, int(r.seqid.num), r.seqid.icode)
                 for a in r:
                     if a.element.name in ('H', 'D') or a.occ <= 0.0:
                         continue
                     pos = a.pos.tolist()
+                    occ_c = min(float(a.occ), 1.0)
                     if a.altloc in ('\0', ' '):
-                        blank_items.append((pos, min(float(a.occ), 1.0)))
+                        if occ_c >= 0.999:
+                            blank_full_items.append((pos, occ_c))
+                        else:
+                            blank_part_by_res.setdefault(r_key, []).append((pos, occ_c))
                     else:
-                        by_alt.setdefault(a.altloc, []).append((pos, min(float(a.occ), 1.0)))
+                        by_alt.setdefault(a.altloc, []).append((pos, occ_c))
 
-        if blank_items:
-            xyz_b = np.array([it[0] for it in blank_items], dtype=np.float64)
-            occ_b = np.array([it[1] for it in blank_items], dtype=np.float64)
+        if blank_full_items:
+            xyz_b = np.array([it[0] for it in blank_full_items], dtype=np.float64)
+            occ_b = np.array([it[1] for it in blank_full_items], dtype=np.float64)
             open_blank = _product_open_from_xyz_occ(xyz_b, occ_b)
         else:
             open_blank = np.ones(cgrid.n_asu, dtype=np.float64)
+
+        # Within a single residue's partial-occupancy conformer (e.g. ARG 18 CD..NH2 at occ=0.50 or SO4 at occ=0.45),
+        # covalently coupled atoms occupy/vacate together -> take max blockage within the residue, product across residues.
+        for _, r_items in sorted(blank_part_by_res.items()):
+            xyz_rp = np.array([it[0] for it in r_items], dtype=np.float64)
+            occ_rp = np.array([it[1] for it in r_items], dtype=np.float64)
+            sx_r, so_r = cgrid.sym_expand_xyz(xyz_rp, cutoff_A=cut_env, occ_arr=occ_rp)
+            if len(sx_r):
+                nb_r = tree_asu.query_ball_point(sx_r, cut_env)
+                lens_r = np.array([len(x) for x in nb_r], dtype=np.int32)
+                if lens_r.sum() > 0:
+                    ai_r = np.repeat(np.arange(len(sx_r), dtype=np.int32), lens_r)
+                    pi_r = np.concatenate([np.asarray(x, dtype=np.int32) for x in nb_r if len(x)])
+                    d_r = np.linalg.norm(asu_pts[pi_r] - sx_r[ai_r], axis=1)
+                    blk_res = np.zeros(cgrid.n_asu, dtype=np.float64)
+                    np.maximum.at(blk_res, pi_r, so_r[ai_r] * expit((r_vdw - d_r) / width))
+                    open_blank = open_blank * np.clip(1.0 - blk_res, 0.0, 1.0)
 
         blocked_alt = np.zeros(cgrid.n_asu, dtype=np.float64)
         for alt, items in sorted(by_alt.items()):

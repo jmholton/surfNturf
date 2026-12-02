@@ -1,117 +1,217 @@
 {
-  "target": "1aho (0.96 A, M=32 conformers, P 21 21 21, grid 108x96x72, nvox=746,496, n_asu=186,624, n_hkl=64,335)",
-  "test_suites": {
-    "python_71_tests": "70 passed, 1 skipped (no GPU on CPU host)",
-    "omp_71_tests": "70 passed, 1 skipped (no GPU on CPU host)",
-    "cuda_71_tests_voltron_titan_v": "71 passed, 0 skipped (82.43 s)"
-  },
-  "kernels_voltron": {
-    "python": {
-      "fast_build_asu_and_mobility_s": 107.2266,
-      "forward_direct_M32_s": 228.75,
-      "forward_and_grad_M32_s": 4.5031,
-      "multib_render_and_pullback_M32_s": 3.3383,
-      "calc_fcalc_20states_s": 5.2652
+  "generated_by": "benchmarks/run_accel_benchmarks.py --merge",
+  "hosts": {
+    "voltron": {
+      "metadata": {
+        "git_commit": "7e274a4cbbfaf495673d172949650da46505006d",
+        "hostname": "voltron.bl831.als.lbl.gov",
+        "platform": "Linux-3.10.0-1160.81.1.el7.x86_64-x86_64-with-glibc2.17",
+        "python": "3.11.15",
+        "omp_num_threads_env": "8",
+        "parsed_omp_threads": 8,
+        "backend_info": {
+          "requested": "auto",
+          "active": "cuda",
+          "available": [
+            "python",
+            "omp",
+            "cuda"
+          ],
+          "omp": {
+            "available": true,
+            "openmp_enabled": true,
+            "compiler": "/opt/rh/devtoolset-7/root/usr/bin/gcc",
+            "flags": "-std=gnu99 -O3 -fopenmp -shared -fPIC -lm",
+            "lib_path": "/dev/shm/snf_pp_bv3_31554/cache/_accel_omp_7c0068488d3fee5a.so",
+            "max_threads": 8,
+            "error": null
+          },
+          "cuda": {
+            "available": true,
+            "nvcc": "/usr/local/cuda/bin/nvcc",
+            "lib_path": "/dev/shm/snf_pp_bv3_31554/cache/_accel_cuda_a133906da1173d54.so",
+            "device_count": 1,
+            "device_name": "NVIDIA TITAN V",
+            "compute_capability": "7.0",
+            "error": null
+          }
+        },
+        "inputs": {
+          "target": "/scratch/jamesh/surfnturf_protonation_2026-11-28/arms/members_A0_stock",
+          "target_md5": "4e0c19f8279a77441a8f97e46781a25b",
+          "fmodel_mtz": "/scratch/jamesh/surfnturf_v030_review_2026-11-26/xray_1aho_v2_l2/phx_dry_flat_float/dry_flat_001_f_model.mtz",
+          "fmodel_md5": "be12e66c37943741e13565d49152eb57",
+          "data_mtz": "/petabyte/home/jamesh/projects/phenix_user_solvent/example/refme.mtz",
+          "data_md5": "1f53c0081419f5384648630569701f80",
+          "M": 32,
+          "grid_shape": [
+            108,
+            96,
+            72
+          ],
+          "nvox": 746496,
+          "n_asu": 186624,
+          "n_hkl": 30996
+        }
+      },
+      "kernels": {
+        "python": {
+          "fast_build_asu_and_mobility_s": 165.888,
+          "forward_direct_M32_s": 264.7385,
+          "forward_and_grad_M32_s": 95.5872,
+          "multib_render_and_pullback_M32_s": 5.5277
+        },
+        "omp": {
+          "fast_build_asu_and_mobility_s": 17.8181,
+          "forward_direct_M32_s": 29.0179,
+          "forward_and_grad_M32_s": 74.5435,
+          "multib_render_and_pullback_M32_s": 0.985,
+          "max_diff_Phi_O": 0.0,
+          "max_diff_B_prot": 1.0658141036401503e-14,
+          "max_diff_gh_direct": 5.329070518200751e-15,
+          "max_diff_grad_theta_rel": 1.0858880555916252e-14,
+          "max_diff_multib_gh": 4.440892098500626e-15,
+          "max_diff_multib_dz": 3.857165041142616e-19
+        },
+        "cuda": {
+          "fast_build_asu_and_mobility_s": 11.1917,
+          "forward_direct_M32_s": 2.0854,
+          "forward_and_grad_M32_s": 3.9624,
+          "multib_render_and_pullback_M32_s": 0.273,
+          "max_diff_Phi_O": 5.960464477539063e-08,
+          "max_diff_B_prot": 1.9539925233402755e-14,
+          "max_diff_gh_direct": 5.329070518200751e-15,
+          "max_diff_grad_theta_rel": 2.3352431303045705e-16,
+          "max_diff_multib_gh": 6.217248937900877e-15,
+          "max_diff_multib_dz": 3.1073036557122045e-19
+        }
+      },
+      "workflows": {
+        "python": {
+          "predict_s": 272.4989,
+          "predict_condense_s": 443.08,
+          "predict_r_free_k1": 0.1395,
+          "predict_condense_r_free_k1": 0.14882,
+          "fit_bmob_s": 605.6576,
+          "fit_bmob_r_free_k1": 0.13696
+        },
+        "omp": {
+          "predict_s": 32.4634,
+          "predict_condense_s": 51.8987,
+          "predict_r_free_k1": 0.1395,
+          "predict_condense_r_free_k1": 0.14882,
+          "fit_bmob_s": 165.441,
+          "fit_bmob_r_free_k1": 0.13696,
+          "predict_max_map_diff_vs_python_eA3": 1.7763568394002505e-15,
+          "predict_condense_max_map_diff_vs_python_eA3": 1.6431300764452317e-14,
+          "fit_bmob_max_map_diff_vs_python_eA3": 1.1920928955078125e-07
+        },
+        "cuda": {
+          "predict_s": 5.2805,
+          "predict_condense_s": 14.1819,
+          "predict_r_free_k1": 0.1395,
+          "predict_condense_r_free_k1": 0.14882,
+          "fit_bmob_s": 84.5342,
+          "fit_bmob_r_free_k1": 0.13696,
+          "predict_max_map_diff_vs_python_eA3": 1.7763568394002505e-15,
+          "predict_condense_max_map_diff_vs_python_eA3": 1.7319479184152442e-14,
+          "fit_bmob_max_map_diff_vs_python_eA3": 2.384185791015625e-07
+        }
+      }
     },
-    "omp_8threads": {
-      "fast_build_asu_and_mobility_s": 13.1078,
-      "forward_direct_M32_s": 8.5913,
-      "forward_and_grad_M32_s": 4.6528,
-      "multib_render_and_pullback_M32_s": 0.6662,
-      "calc_fcalc_20states_s": 0.8249,
-      "max_diff_Phi_O": 0.0,
-      "max_diff_d_min": 0.0,
-      "max_diff_gh_direct": 5.329070518200751e-15,
-      "max_diff_grad_theta": 1.0016477714993347e-16,
-      "max_diff_multib_gh": 5.329070518200751e-15,
-      "max_diff_multib_dz": 2.529140430613565e-15,
-      "max_diff_fcalc": 0.0
-    },
-    "cuda_titan_v": {
-      "fast_build_asu_and_mobility_s": 5.5363,
-      "forward_direct_M32_s": 1.1498,
-      "forward_and_grad_M32_s": 0.9724,
-      "multib_render_and_pullback_M32_s": 0.1743,
-      "calc_fcalc_20states_s": 0.2167,
-      "max_diff_Phi_O": 5.960464477539063e-08,
-      "max_diff_d_min": 8.881784197001252e-16,
-      "max_diff_gh_direct": 5.329070518200751e-15,
-      "max_diff_grad_theta": 1.2380767752634886e-15,
-      "max_diff_multib_gh": 8.881784197001252e-15,
-      "max_diff_multib_dz": 2.229119666630197e-15,
-      "max_diff_fcalc": 2.9647603192053485e-13
-    }
-  },
-  "kernels_octamus1": {
-    "python": {
-      "fast_build_asu_and_mobility_s": 82.007,
-      "forward_direct_M32_s": 113.8411,
-      "forward_and_grad_M32_s": 4.0058,
-      "multib_render_and_pullback_M32_s": 2.8815,
-      "calc_fcalc_20states_s": 3.1551
-    },
-    "omp_8threads": {
-      "fast_build_asu_and_mobility_s": 10.7435,
-      "forward_direct_M32_s": 5.7417,
-      "forward_and_grad_M32_s": 3.816,
-      "multib_render_and_pullback_M32_s": 0.5059,
-      "calc_fcalc_20states_s": 0.4295,
-      "max_diff_Phi_O": 0.0,
-      "max_diff_d_min": 0.0,
-      "max_diff_gh_direct": 4.440892098500626e-15,
-      "max_diff_grad_theta": 1.9200020106402498e-16,
-      "max_diff_multib_gh": 5.329070518200751e-15,
-      "max_diff_multib_dz": 2.338457220560624e-15,
-      "max_diff_fcalc": 3.166580282858294e-13
-    }
-  },
-  "workflows_octamus1": {
-    "python": {
-      "predict_mdir_s": 117.3112,
-      "predict_condense_mdir_s": 180.3271,
-      "fit_bmob_mdir_s": 114.6198,
-      "fit_chem_stock_dry_s": 626.552,
-      "predict_r_free_k1": 0.13666,
-      "predict_condense_r_free_k1": 0.1391,
-      "fit_bmob_r_free_k1": 0.13316,
-      "fit_chem_r_free_k1": 0.13563
-    },
-    "omp_8threads": {
-      "predict_mdir_s": 8.4227,
-      "predict_condense_mdir_s": 15.4479,
-      "fit_bmob_mdir_s": 54.0317,
-      "fit_chem_stock_dry_s": 522.4512,
-      "predict_r_free_k1": 0.13666,
-      "predict_condense_r_free_k1": 0.1391,
-      "fit_bmob_r_free_k1": 0.13316,
-      "fit_chem_r_free_k1": 0.13563,
-      "predict_max_map_diff_vs_python_eA3": 0.0,
-      "fit_bmob_max_map_diff_vs_python_eA3": 2.384185791015625e-07,
-      "fit_chem_max_map_diff_vs_python_eA3": 5.960464477539063e-08
-    }
-  },
-  "workflows_voltron": {
-    "omp_8threads": {
-      "predict_mdir_s": 11.2194,
-      "predict_condense_mdir_s": 22.9269,
-      "fit_bmob_mdir_s": 50.8538,
-      "fit_chem_stock_dry_s": 634.3866,
-      "predict_r_free_k1": 0.13685,
-      "predict_condense_r_free_k1": 0.13946,
-      "fit_bmob_r_free_k1": 0.13369,
-      "fit_chem_r_free_k1": 0.13571
-    },
-    "cuda_titan_v": {
-      "predict_mdir_s": 4.8467,
-      "predict_condense_mdir_s": 9.3815,
-      "fit_bmob_mdir_s": 18.0774,
-      "fit_chem_stock_dry_s": 228.3729,
-      "predict_r_free_k1": 0.13685,
-      "predict_condense_r_free_k1": 0.13946,
-      "fit_bmob_r_free_k1": 0.13369,
-      "fit_chem_r_free_k1": 0.13571,
-      "predict_max_map_diff_vs_omp_eA3": 0.0,
-      "fit_bmob_max_map_diff_vs_omp_eA3": 4.76837158203125e-07
+    "octamus1": {
+      "metadata": {
+        "git_commit": "7e274a4cbbfaf495673d172949650da46505006d",
+        "hostname": "octamus1.bl831.als.lbl.gov",
+        "platform": "Linux-3.10.0-1160.102.1.el7.x86_64-x86_64-with-glibc2.17",
+        "python": "3.11.15",
+        "omp_num_threads_env": "8",
+        "parsed_omp_threads": 8,
+        "backend_info": {
+          "requested": "auto",
+          "active": "omp",
+          "available": [
+            "python",
+            "omp"
+          ],
+          "omp": {
+            "available": true,
+            "openmp_enabled": true,
+            "compiler": "/opt/rh/devtoolset-8/root/usr/bin/gcc",
+            "flags": "-std=gnu99 -O3 -fopenmp -shared -fPIC -lm",
+            "lib_path": "/dev/shm/snf_pp_bo3_234402/cache/_accel_omp_7503e40a157a6f68.so",
+            "max_threads": 8,
+            "error": null
+          },
+          "cuda": {
+            "available": false,
+            "nvcc": null,
+            "lib_path": null,
+            "device_count": 0,
+            "device_name": null,
+            "compute_capability": null,
+            "error": "No NVIDIA CUDA GPU detected via nvidia-smi"
+          }
+        },
+        "inputs": {
+          "target": "/scratch/jamesh/surfnturf_protonation_2026-11-28/arms/members_A0_stock",
+          "target_md5": "4e0c19f8279a77441a8f97e46781a25b",
+          "fmodel_mtz": "/scratch/jamesh/surfnturf_v030_review_2026-11-26/xray_1aho_v2_l2/phx_dry_flat_float/dry_flat_001_f_model.mtz",
+          "fmodel_md5": "be12e66c37943741e13565d49152eb57",
+          "data_mtz": "/petabyte/home/jamesh/projects/phenix_user_solvent/example/refme.mtz",
+          "data_md5": "1f53c0081419f5384648630569701f80",
+          "M": 32,
+          "grid_shape": [
+            108,
+            96,
+            72
+          ],
+          "nvox": 746496,
+          "n_asu": 186624,
+          "n_hkl": 30996
+        }
+      },
+      "kernels": {
+        "python": {
+          "fast_build_asu_and_mobility_s": 111.414,
+          "forward_direct_M32_s": 149.3012,
+          "forward_and_grad_M32_s": 72.1296,
+          "multib_render_and_pullback_M32_s": 3.5962
+        },
+        "omp": {
+          "fast_build_asu_and_mobility_s": 10.3748,
+          "forward_direct_M32_s": 19.2286,
+          "forward_and_grad_M32_s": 54.3232,
+          "multib_render_and_pullback_M32_s": 0.7387,
+          "max_diff_Phi_O": 0.0,
+          "max_diff_B_prot": 1.0658141036401503e-14,
+          "max_diff_gh_direct": 5.329070518200751e-15,
+          "max_diff_grad_theta_rel": 1.0857492781883834e-14,
+          "max_diff_multib_gh": 3.552713678800501e-15,
+          "max_diff_multib_dz": 4.060828235264035e-19
+        }
+      },
+      "workflows": {
+        "python": {
+          "predict_s": 150.2036,
+          "predict_condense_s": 270.7557,
+          "predict_r_free_k1": 0.1395,
+          "predict_condense_r_free_k1": 0.14882,
+          "fit_bmob_s": 295.6617,
+          "fit_bmob_r_free_k1": 0.13696
+        },
+        "omp": {
+          "predict_s": 17.151,
+          "predict_condense_s": 28.792,
+          "predict_r_free_k1": 0.1395,
+          "predict_condense_r_free_k1": 0.14882,
+          "fit_bmob_s": 87.9449,
+          "fit_bmob_r_free_k1": 0.13696,
+          "predict_max_map_diff_vs_python_eA3": 1.7763568394002505e-15,
+          "predict_condense_max_map_diff_vs_python_eA3": 1.7541523789077473e-14,
+          "fit_bmob_max_map_diff_vs_python_eA3": 2.384185791015625e-07
+        }
+      }
     }
   }
 }

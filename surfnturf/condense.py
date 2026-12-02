@@ -22,6 +22,7 @@ from scipy import fft as sp_fft
 from scipy.spatial import cKDTree
 from scipy.special import expit
 
+from .accel import parse_omp_threads
 from .field import ASUGrid, RHO_BULK, R_OH
 
 _O_IT92 = gemmi.Element("O").it92
@@ -219,15 +220,54 @@ def condense_hydration_divots(
     vox_vol = float(grid.cell.volume) / float(grid.nvox)
     mult_vox = grid.orbit_mult * vox_vol
     n_ops = len(grid.ops)
-    w_fft = max(1, min(8, int(os.environ.get("OMP_NUM_THREADS", "4"))))
+    w_fft = parse_omp_threads(default=4, cap=8)
 
     rho_cont_asu = grid.full_3d_to_asu_mean(rho_in_3d)
     f_open_asu = np.asarray(aux.get("f_open_asu", np.ones(n_asu)), dtype=np.float64)
     gcore_asu = np.asarray(aux.get("gcore_asu", f_open_asu), dtype=np.float64)
-    tpin_asu = (
+    tpin_raw = (
         np.asarray(aux["T_pin_asu"], dtype=np.float64)
         if aux.get("T_pin_asu") is not None else np.zeros(n_asu, dtype=np.float64)
     )
+    gO_m_raw = aux.get("gO_m")
+    gO_m = (
+        np.maximum(np.asarray(gO_m_raw, dtype=np.float64), 0.0)
+        if (gO_m_raw is not None and np.asarray(gO_m_raw).ndim == 2 and np.asarray(gO_m_raw).shape[0] >= 1)
+        else None
+    )
+    M_g = int(gO_m.shape[0]) if gO_m is not None else 0
+    mw_g = None
+    if M_g >= 1:
+        mw_g = np.asarray(aux.get("member_weights", np.full(M_g, 1.0 / M_g)), dtype=np.float64)
+        if len(mw_g) != M_g:
+            mw_g = np.full(M_g, 1.0 / M_g, dtype=np.float64)
+        mw_g = mw_g / max(float(np.sum(mw_g)), 1e-12)
+
+    # Pose-pure ordered-peak weights a_m(p): reduces identically to single-pose when M == 1, while unmixing
+    # tethered conformer peaks (gO_m > 1) from both clashing (gO_m ~ 0) and untethered bulk (gO_m ~ 1) poses.
+    b_tot_m_raw = aux.get("B_tot_m")
+    b_tot_pose_asu = aux.get("B_tot_asu")
+    if M_g > 1:
+        e_m = np.maximum(gO_m - 1.0, 0.0)
+        a_m = mw_g[:, None] * (e_m * e_m + 1e-4 * np.maximum(gO_m, 1e-3))
+        a_sum = np.maximum(np.sum(a_m, axis=0), 1e-12)
+        g_pose_asu = np.sum(a_m * gO_m, axis=0) / a_sum
+        tpin_asu = (np.sum(a_m * tpin_raw, axis=0) / a_sum) if (tpin_raw.ndim == 2 and tpin_raw.shape[0] == M_g) else (
+            np.mean(tpin_raw, axis=0) if tpin_raw.ndim == 2 else tpin_raw
+        )
+        if b_tot_m_raw is not None:
+            btm = np.asarray(b_tot_m_raw, dtype=np.float64)
+            if btm.ndim == 2 and btm.shape[0] == M_g:
+                b_tot_pose_asu = np.sum(a_m * btm, axis=0) / a_sum
+    else:
+        e_m = None
+        g_pose_asu = gO_m[0] if M_g == 1 else np.maximum(gO_asu, 0.0)
+        tpin_asu = tpin_raw[0] if (tpin_raw.ndim == 2 and tpin_raw.shape[0] == 1) else (
+            np.mean(tpin_raw, axis=0) if tpin_raw.ndim == 2 else tpin_raw
+        )
+        if b_tot_m_raw is not None and b_tot_pose_asu is None:
+            btm = np.asarray(b_tot_m_raw, dtype=np.float64)
+            b_tot_pose_asu = btm[0] if btm.ndim == 2 else btm
 
     # Obligate core mask: strictly 0 inside obligate protein interior where both gcore and rho_cont vanish
     supp_asu = np.where((gcore_asu < 1e-3) & (rho_cont_asu < 2e-4), 0.0, 1.0)
@@ -268,49 +308,86 @@ def condense_hydration_divots(
             else:
                 alt_hv_trees[str(alt_L)] = (float(occ_L), None)
 
-    def _check_solute_clearance(x_pt):
-        """Return `(ok, altloc_char, occ_cap)` after checking blank/altloc & per-conformer heavy-atom distances."""
+    def _check_solute_clearance(x_pt, u_idx: int, pass_id: int):
+        """Return `(ok, altloc_char, occ_cap, active_pose_mask)` checking per-pose clearance & active tethering."""
         xf = grid.F @ np.asarray(x_pt, dtype=np.float64)
         xw = (xf - np.floor(xf)) @ grid.O.T
         if blank_hv_tree is not None:
             d_bl, _ = blank_hv_tree.query(xw)
             if float(d_bl) < d_sol_cut:
-                return False, " ", 0.0
+                return False, " ", 0.0, None
 
         open_conf_w = 1.0
+        active_pose_mask = None
         if conf_hv_trees:
+            n_c = len(conf_hv_trees)
+            open_mask = np.zeros(n_c, dtype=bool)
             w_acc = 0.0
             for m_i, tr_m in enumerate(conf_hv_trees):
-                wm = float(conf_mw[m_i]) if m_i < len(conf_mw) else (1.0 / len(conf_hv_trees))
+                wm = float(conf_mw[m_i]) if m_i < len(conf_mw) else (1.0 / n_c)
                 if tr_m is None:
+                    open_mask[m_i] = True
                     w_acc += wm
                 else:
                     dm, _ = tr_m.query(xw)
                     if float(dm) >= d_sol_cut:
+                        open_mask[m_i] = True
                         w_acc += wm
             open_conf_w = w_acc
             if open_conf_w < 0.12:
-                return False, " ", 0.0
+                return False, " ", 0.0, None
+            active_pose_mask = open_mask
+            if gO_m is not None and M_g == n_c and n_c > 1:
+                g_thr = 1.22 if pass_id == 1 else 0.95
+                struct_mask = open_mask & (gO_m[:, u_idx] >= g_thr)
+                if np.any(struct_mask):
+                    w_struct = float(np.sum(conf_mw[struct_mask]))
+                    if w_struct >= 0.10:
+                        active_pose_mask = struct_mask
+                        open_conf_w = w_struct
 
         if alt_hv_trees:
             open_alts = []
             clash_alts = []
+            tether_alts = []
             for alt_L, (occ_L, tr_L) in sorted(alt_hv_trees.items()):
                 if tr_L is None:
                     open_alts.append((alt_L, occ_L))
                 else:
                     dL, _ = tr_L.query(xw)
-                    if float(dL) >= d_sol_cut:
+                    dL_f = float(dL)
+                    if dL_f >= d_sol_cut:
                         open_alts.append((alt_L, occ_L))
+                        if dL_f <= 3.55:
+                            tether_alts.append((alt_L, occ_L, dL_f))
                     else:
                         clash_alts.append(alt_L)
             if not open_alts:
-                return False, " ", 0.0
+                # Allow vacancy-conformer sites when sum(alt occs) < 1 leaves open_conf_w >= 0.12
+                if open_conf_w < 0.12:
+                    return False, " ", 0.0, active_pose_mask
+                return True, " ", float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask
             if clash_alts:
-                best_L, best_occ = max(open_alts, key=lambda t: t[1])
-                return True, str(best_L)[:1], float(np.clip(best_occ, 0.05, 1.0))
+                sum_open_alt = float(sum(t[1] for t in open_alts))
+                eff_cap = open_conf_w if conf_hv_trees else sum_open_alt
+                # Assign explicit single-letter altloc when a unique open altloc exists (e.g. A/B split);
+                # when multiple altlocs are open (e.g. 15/16 open Arg rotamers), keep blank altloc with total open occ_cap.
+                tag_char = str(open_alts[0][0])[:1] if len(open_alts) == 1 else " "
+                return True, tag_char, float(np.clip(eff_cap, 0.05, 1.0)), active_pose_mask
+            if (
+                active_pose_mask is not None
+                and not np.all(active_pose_mask)
+                and len(open_alts) >= 2
+                and len(tether_alts) >= 1
+            ):
+                min_td = min(t[2] for t in tether_alts)
+                best_teth = [t for t in tether_alts if t[2] <= min_td + 0.35]
+                if len(best_teth) == 1:
+                    # Swinging sidechain (no steric clash, but a single altloc tethers this water while others swung away)
+                    tag_char = str(best_teth[0][0])[:1]
+                    return True, tag_char, float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask
 
-        return True, " ", float(np.clip(open_conf_w, 0.05, 1.0))
+        return True, " ", float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask
 
     # 1. Support-normalized smooth background envelope (~2.9 A FWHM, R=3 A baseline analog)
     G_bg = np.exp(-float(B_bg) * grid.stol2)
@@ -325,9 +402,12 @@ def condense_hydration_divots(
     rho_bg_asu = grid.full_3d_to_asu_mean(rho_bg_3d)
     drho_asu = rho_cont_asu - rho_bg_asu
 
-    # 2. Conditional open-conformer oxygen propensity (recovers altloc-clashing water peaks cleanly)
+    # 2. Pose-conditioned open-conformer oxygen propensity (recovers both clashing & swinging-rotamer water peaks)
     open_gate = expit((f_open_asu - 0.12) / 0.04)
-    g_cond_asu = (np.maximum(gO_asu, 0.0) / np.maximum(f_open_asu, 0.20)) * open_gate
+    if M_g > 1:
+        g_cond_asu = g_pose_asu * open_gate
+    else:
+        g_cond_asu = (np.maximum(gO_asu, 0.0) / np.maximum(f_open_asu, 0.20)) * open_gate
 
     B_pot = 8.0 * (math.pi ** 2) * (float(sigma_pot) ** 2)
     G_pot_k = np.exp(-B_pot * grid.stol2)
@@ -347,21 +427,21 @@ def condense_hydration_divots(
     max_shift_A = 0.55 * float(np.max(vox_spacings))
 
     accepted_asu = []      # list of dicts with x_cart, n_stab, pass_id, lam_iso, eigs, g_cond, w_bridge
-    expanded_beads = []    # symmetry-expanded positions within cutoff of [0, 1)^3 for fast hard-core rejection
 
     def _rebuild_expanded_tree():
         if not accepted_asu:
-            return None
+            return None, None, None
         pts_arr = np.array([rec["x_cart"] for rec in accepted_asu], dtype=np.float64)
-        SX, _ = grid.sym_expand(pts_arr, cutoff_A=float(d_oo_min) + 0.8, dedup_self=False)
-        return cKDTree(SX) if len(SX) > 0 else None
+        SX, Si = grid.sym_expand(pts_arr, cutoff_A=float(d_oo_min) + 0.8, dedup_self=False)
+        if len(SX) == 0:
+            return None, None, None
+        return cKDTree(SX), SX, Si
 
     def _try_accept_candidates(cand_u_indices, score_vec, V_field_3d, pass_id: int, w_bridge_asu=None):
-        nonlocal expanded_beads
         if len(cand_u_indices) == 0 or len(accepted_asu) >= int(max_beads_asu):
             return
         order = cand_u_indices[np.argsort(-score_vec[cand_u_indices])]
-        tree_acc = _rebuild_expanded_tree()
+        tree_acc, SX_acc, Si_acc = _rebuild_expanded_tree()
 
         for u_idx in order:
             if len(accepted_asu) >= int(max_beads_asu):
@@ -373,10 +453,11 @@ def condense_hydration_divots(
             i2 = rem - i1 * nw
             x0 = grid.asu_xyz[u_idx]
 
-            # Quick pre-check before Hessian / polish
+            # Quick pre-check before Hessian / polish (only skip < 1.0 A before pose-overlap check when M_g > 1)
             if tree_acc is not None:
                 d_prev, _ = tree_acc.query(x0)
-                if float(d_prev) < float(d_oo_min) - max_shift_A - 0.05:
+                pre_cut = (1.00 if M_g > 1 else float(d_oo_min)) - max_shift_A - 0.05
+                if float(d_prev) < pre_cut:
                     continue
 
             gx, Hx = _cartesian_grad_and_hessian_at_ijk(V_field_3d, (i0, i1, i2), grid.O, grid.F)
@@ -398,25 +479,42 @@ def condense_hydration_divots(
                 n_stab = max(1, int(np.sum(self_ds < 0.15)))
 
             if not allow_disordered_special_pair:
-                # G6: Zero exceptions — every non-coincident symmetry mate must satisfy d_OO >= d_oo_min!
+                # G6: Zero exceptions — every non-coincident symmetry mate of the SAME pose must satisfy d_OO >= d_oo_min!
                 if np.any((self_ds >= 0.15) & (self_ds < float(d_oo_min))):
                     continue
-                has_disordered_mate = False
+                has_disordered_self_mate = False
             else:
                 if np.any((self_ds >= 0.15) & (self_ds < 1.65)):
                     continue
-                has_disordered_mate = bool(np.any((self_ds >= 1.65) & (self_ds < float(d_oo_min))))
+                has_disordered_self_mate = bool(np.any((self_ds >= 1.65) & (self_ds < float(d_oo_min))))
 
-            # G7: Post-polish solute heavy-atom clash guard & altloc assignment
-            sol_ok, altloc_tag, occ_cap_sol = _check_solute_clearance(x_cand)
+            # G7: Post-polish solute heavy-atom clash guard & active-pose mask
+            sol_ok, altloc_tag, occ_cap_sol, cand_pose_mask = _check_solute_clearance(x_cand, int(u_idx), int(pass_id))
             if not sol_ok:
                 continue
 
-            # Hard-core exclusion against all previously accepted beads + their crystal symmetry mates
+            # Hard-core exclusion: strict d_OO >= d_oo_min within EVERY pose; disjoint-pose altloc pairs allowed >= 1.00 A
+            disjoint_prev_indices = []
             if tree_acc is not None:
-                d_near, _ = tree_acc.query(x_cand)
-                if float(d_near) < float(d_oo_min):
-                    continue
+                close_nb = tree_acc.query_ball_point(x_cand, float(d_oo_min))
+                if close_nb:
+                    clash_same_pose = False
+                    for nb_k in close_nb:
+                        d_nb = float(np.linalg.norm(SX_acc[nb_k] - x_cand))
+                        j_prev = int(Si_acc[nb_k])
+                        prev_mask = accepted_asu[j_prev].get("pose_mask")
+                        coexist = (
+                            cand_pose_mask is None
+                            or prev_mask is None
+                            or len(cand_pose_mask) != len(prev_mask)
+                            or bool(np.any(cand_pose_mask & prev_mask))
+                        )
+                        if coexist or d_nb < 1.00:
+                            clash_same_pose = True
+                            break
+                        disjoint_prev_indices.append(j_prev)
+                    if clash_same_pose:
+                        continue
 
             # Compute 3D harmonic stiffness lambda_iso (must be stiff in all 3 Cartesian directions!)
             pos_eigs = np.maximum(evals, 0.0)
@@ -425,11 +523,16 @@ def condense_hydration_divots(
             if eta_j < float(eta_min_keep):
                 continue
 
+            for j_prev in disjoint_prev_indices:
+                accepted_asu[j_prev]["disordered_pair"] = True
+
             accepted_asu.append({
                 "u_idx": int(u_idx),
                 "x_cart": x_cand,
                 "n_stab": int(n_stab),
-                "disordered_pair": has_disordered_mate,
+                "disordered_pair": bool(has_disordered_self_mate or len(disjoint_prev_indices) > 0),
+                "disordered_self_mate": bool(has_disordered_self_mate),
+                "pose_mask": cand_pose_mask,
                 "altloc": altloc_tag,
                 "occ_cap": float(occ_cap_sol),
                 "pass_id": int(pass_id),
@@ -442,15 +545,19 @@ def condense_hydration_divots(
                 "w_bridge": float(w_bridge_asu[u_idx]) if w_bridge_asu is not None else 0.0,
             })
             # Incremental update of expanded tree
-            tree_acc = _rebuild_expanded_tree()
+            tree_acc, SX_acc, Si_acc = _rebuild_expanded_tree()
 
     # Pass 1: Primary solute-tethered & groove-caged hydration maxima
     max_mask_p1_3d = _find_26_local_maxima_mask(g_cond_sm_3d, min_val=float(gcond_min_p1) * 0.85)
     max_p1_asu = max_mask_p1_3d.ravel()[grid.asu_reps]
+    if M_g > 1:
+        g_elig_p1 = (g_pose_asu >= float(gO_min_p1)) & ((mw_g @ e_m) >= 0.08)
+    else:
+        g_elig_p1 = (gO_asu >= float(gO_min_p1))
     elig_p1 = np.nonzero(
         max_p1_asu
         & (supp_asu > 0.5)
-        & (gO_asu >= float(gO_min_p1))
+        & g_elig_p1
         & (g_cond_sm_asu >= float(gcond_min_p1))
         & (drho_asu >= float(drho_min_p1))
     )[0]
@@ -509,7 +616,7 @@ def condense_hydration_divots(
     eta_vec = np.array([rec["eta"] for rec in accepted_asu], dtype=np.float64)
 
     sigma0_sq = float(sigma_pot) ** 2
-    b_tot_in = aux.get("B_tot_asu")
+    b_tot_in = b_tot_pose_asu if b_tot_pose_asu is not None else aux.get("B_tot_asu")
     B_vec = np.empty(J, dtype=np.float64)
     for j, rec in enumerate(accepted_asu):
         u_j = rec["u_idx"]
@@ -520,11 +627,17 @@ def condense_hydration_divots(
         c_amp = float(np.clip((g_sm_j - 0.85) / g_sm_j, 0.30, 0.90))
         sig_site_sq = max(c_amp / max(rec["lam_iso"], 0.35) - sigma0_sq, float(b_intr_min) / (8.0 * math.pi * math.pi))
         b_cand = float(np.clip(b_base + 8.0 * (math.pi ** 2) * sig_site_sq, b_base + float(b_intr_min), 65.0))
-        if b_tot_in is not None and B_anchor_asu is None:
-            # Never re-blur a site into a wider B than Stage I's own local rendering kernel!
+        if B_anchor_asu is not None:
+            b_cand = min(b_cand, max(float(B_anchor_asu[u_j]), b_base + float(b_intr_min)))
+        elif b_tot_in is not None:
+            # Never re-blur a site into a wider B than its active-pose Stage-I rendering kernel!
             b_s1 = float(b_tot_in[u_j])
             if b_s1 > float(B_map) + 0.5:
                 b_cand = min(b_cand, b_s1)
+        else:
+            # Coordinate-only Stage I (no B_tot_asu): cap at Stage I's intrinsic MD width (B_map + 15 A^2)
+            # so flat l2 curvature never smears an ordered peak wider than the input continuum!
+            b_cand = min(b_cand, max(float(B_map) + 15.0, 18.0))
         B_vec[j] = b_cand
         rec["B_iso"] = B_vec[j]
 
@@ -577,11 +690,11 @@ def condense_hydration_divots(
     drho_ju = p_ju * avail_asu[ui_u]
     E_raw_j = np.bincount(ji_u, weights=drho_ju * mult_vox[ui_u], minlength=J)
 
-    # Pauli hard-sphere & open-conformer occupancy cap per discrete site (<= 10.2 * occ_cap electrons per site)
+    # Pauli hard-sphere & active-pose occupancy cap per discrete site (<= 10.2 * occ_cap electrons per site)
     scale_j = np.ones(J, dtype=np.float64)
     for j, rec in enumerate(accepted_asu):
         n_sites_cell = float(n_ops) / float(max(rec["n_stab"], 1))
-        base_cap_e = 5.1 if rec["disordered_pair"] else 10.2
+        base_cap_e = 5.1 if rec.get("disordered_self_mate", False) else 10.2
         max_e_per_site = base_cap_e * float(rec.get("occ_cap", 1.0))
         e_cap_cell = max_e_per_site * n_sites_cell
         if E_raw_j[j] > e_cap_cell and E_raw_j[j] > 1e-12:
