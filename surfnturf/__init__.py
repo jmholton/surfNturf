@@ -1,6 +1,6 @@
 """surfNturf: Differentiable multi-conformer crystal hydration (Surf), conformer reconnection (Turf), 3D water mobility B(x), and X-ray solvent modelling."""
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 from .data import get_pretrained_weights_path, load_bmob_phys_preset
 from .accel import available_backends, backend_info, get_backend, set_backend, use_backend
@@ -52,6 +52,12 @@ try:
         write_fpart_mtz_on_hkl,
         write_fpart_mtz_to_dmin,
         predict_maps_for_target,
+        place_explicit_waters_from_solvent,
+        write_pdb_preserving_case,
+    )
+    from .altloc_tether import (
+        resolve_water_altloc_tether,
+        verify_altloc_tether,
     )
     from .hydrogens import complete_conformer_hydrogens
     from .bmob import (
@@ -173,6 +179,10 @@ __all__ = [
     "write_fpart_mtz_on_hkl",
     "write_fpart_mtz_to_dmin",
     "predict_maps_for_target",
+    "place_explicit_waters_from_solvent",
+    "write_pdb_preserving_case",
+    "resolve_water_altloc_tether",
+    "verify_altloc_tether",
     "complete_conformer_hydrogens",
     "MobilityFeatures",
     "SlimDatasetBundle",

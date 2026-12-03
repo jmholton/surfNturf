@@ -950,5 +950,137 @@ class TestLowercaseAltlocAndUntangledEnsembleFixes(unittest.TestCase):
             np.testing.assert_allclose(solv_all, mean_solv_letters, rtol=1e-12, atol=5e-4)
 
 
+class TestAltlocTetherAndRefmacOccSum(unittest.TestCase):
+    """Verify v0.4.2 `altloc_tether` (Shell-1 + Shell-2 BFS) and Refmac `occ-sum` (< 0.995) enforcement."""
+
+    def test_altloc_tether_shell1_shell2_bfs_and_237A_clash_rejection(self):
+        from surfnturf import resolve_water_altloc_tether, verify_altloc_tether
+
+        # 2-letter all-altloc protein ('A' and 'a', 0.50 each) + an untethered orphan existing water on 'w'
+        # Conformer 'A' OD1 sits at (5.00, 5.00, 5.00); Conformer 'a' OD1 sits at (5.38, 5.00, 5.00).
+        # Candidate 1 at (7.73, 5.00, 5.00):
+        #   - d to 'a' OD1 = 2.35 A (< 2.38 A Refmac O clash, even though >= 2.20 A!) -> 'a' MUST be rejected!
+        #   - d to 'A' OD1 = 2.73 A (ideal H-bond, <= 3.54 A) -> 'A' selected in Shell 1!
+        # Candidate 2 at (10.50, 5.00, 5.00):
+        #   - d to 'A' OD1 = 5.50 A (> 3.54 A, not Shell 1), d to Candidate 1 = 2.77 A (<= 3.54 A) -> 'A' via Shell-2 BFS!
+        # Candidate 3 at (15.00, 15.00, 12.20):
+        #   - sits 2.80 A from untethered orphan existing water HOH z 9(w) at (15.00, 15.00, 15.00) -> MUST be rejected!
+        pdb_lines = [
+            "CRYST1   24.000   24.000   24.000  90.00  90.00  90.00 P 1           1",
+            "ATOM      1  CG AASP A   1       3.800   5.000   5.000  0.50 10.00           C",
+            "ATOM      2  OD1AASP A   1       5.000   5.000   5.000  0.50 10.00           O",
+            "ATOM      3  CG aASP A   1       4.180   5.000   5.000  0.50 10.00           C",
+            "ATOM      4  OD1aASP A   1       5.380   5.000   5.000  0.50 10.00           O",
+            "HETATM   10  O  wHOH z   9      15.000  15.000  15.000  0.30 18.00           O",
+            "END",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            p_in = os.path.join(td, "tether_in.pdb")
+            with open(p_in, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(pdb_lines) + "\n")
+            st = gemmi.read_structure(p_in)
+            base_v = verify_altloc_tether(p_in)
+            self.assertEqual(base_v["n_altloc_tether_viol"], 1)  # HOH z9(w)
+            self.assertEqual(base_v["n_refmac_viol"], 0)
+
+            cands = [
+                {"xyz": np.array([7.730, 5.000, 5.000]), "occ": 0.50, "b_iso": 20.0, "preferred_alt": "a", "gO_by_alt": {"a": 9.0, "A": 7.0}},
+                {"xyz": np.array([10.500, 5.000, 5.000]), "occ": 0.40, "b_iso": 22.0, "preferred_alt": "A", "gO_by_alt": {"a": 3.0, "A": 4.0}},
+                {"xyz": np.array([15.000, 15.000, 12.200]), "occ": 0.45, "b_iso": 22.0, "preferred_alt": "w"},
+            ]
+            acc, stats = resolve_water_altloc_tether(
+                st, st.cell, gemmi.SpaceGroup("P 1"), cands, min_occ=0.20, altloc_mode="altloc_tether", enforce_refmac_occ=True
+            )
+            self.assertEqual(len(acc), 2)
+            self.assertEqual(stats["n_shell1_placed"], 1)
+            self.assertEqual(stats["n_shell2_placed"], 1)
+            # Candidate 1 avoided 'a' (2.35 A < 2.38 A), picked 'A', and capped 0.50 -> 0.49 because 'a' (0.50) clashed!
+            self.assertEqual(acc[0]["altloc"], "A")
+            self.assertAlmostEqual(acc[0]["occ"], 0.49, places=2)
+            # Candidate 2 chained to Candidate 1 via Shell-2 BFS on 'A', with no solute clash -> uncapped 0.40!
+            self.assertEqual(acc[1]["altloc"], "A")
+            self.assertAlmostEqual(acc[1]["occ"], 0.40, places=2)
+
+            # Appending acc to p_in produces ZERO additional tether or Refmac violations!
+            from surfnturf.io import _append_waters_to_pdb_preserving_lines
+            p_out = os.path.join(td, "tether_out.pdb")
+            _append_waters_to_pdb_preserving_lines(p_in, p_out, acc, default_chain_id="z")
+            after_v = verify_altloc_tether(p_out)
+            self.assertEqual(after_v["n_altloc_tether_viol"], 1)  # still only pre-existing z9(w)
+            self.assertEqual(after_v["n_refmac_viol"], 0)
+            self.assertEqual(after_v["n_shell1"], 1)
+            self.assertEqual(after_v["n_shell2_plus"], 1)
+
+    def test_refmac_groupwise_pigeonhole_wat_swap_cap_and_cli_mode(self):
+        from surfnturf import resolve_water_altloc_tether, verify_altloc_tether
+        from surfnturf.io import _append_waters_to_pdb_preserving_lines
+
+        # 4 conformers ('A','B','a','b', 0.25 each):
+        #   - Residue 1: 'A','B','a' (sum=0.75) clash with Site 1 (8.0, 6.0, 6.0), while 'b' tethers it at 2.76 A!
+        #   - Residue 2: 'A' (0.25) clashes with Site 2 (15.0, 6.0, 6.0), while 'B','a','b' tether it at ~2.78 A,
+        #     AND existing conformer-swapped HOH z 5(A, occ=0.65) sits 1.80 A away (< 2.30 A)!
+        pdb_lines = [
+            "CRYST1   24.000   24.000   24.000  90.00  90.00  90.00 P 1           1",
+            "ATOM      1  OD1AASP A   1       8.000   6.000   6.000  0.25 10.00           O",
+            "ATOM      2  OD1BASP A   1       8.100   6.000   6.000  0.25 10.00           O",
+            "ATOM      3  OD1aASP A   1       7.900   6.000   6.000  0.25 10.00           O",
+            "ATOM      4  OD1bASP A   1       5.240   6.000   6.000  0.25 10.00           O",
+            "ATOM      5  OD1AGLU A   2      15.000   5.000   6.000  0.25 10.00           O",
+            "ATOM      6  OD1BGLU A   2      12.220   6.000   6.000  0.25 10.00           O",
+            "ATOM      7  OD1aGLU A   2      12.220   6.050   6.000  0.25 10.00           O",
+            "ATOM      8  OD1bGLU A   2      12.220   5.950   6.000  0.25 10.00           O",
+            "HETATM   20  O  AHOH z   5      15.000   7.800   6.000  0.65 18.00           O",
+            "END",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            p_in = os.path.join(td, "pigeon.pdb")
+            with open(p_in, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(pdb_lines) + "\n")
+            st = gemmi.read_structure(p_in)
+
+            cands = [
+                {"xyz": np.array([8.000, 6.000, 6.000]), "occ": 0.45, "b_iso": 20.0},
+                {"xyz": np.array([15.000, 6.000, 6.000]), "occ": 0.55, "b_iso": 20.0},
+            ]
+            acc, _ = resolve_water_altloc_tether(
+                st, st.cell, gemmi.SpaceGroup("P 1"), cands, min_occ=0.20, altloc_mode="auto", enforce_refmac_occ=True
+            )
+            self.assertEqual(len(acc), 2)
+            # Site 1: A,B,a clash (q_clash=0.75) -> only 'b' valid, occ capped from 0.45 to 0.24 (0.24 + 0.75 = 0.99 < 0.995)!
+            self.assertEqual(acc[0]["altloc"], "b")
+            self.assertAlmostEqual(acc[0]["occ"], 0.24, places=2)
+            # Site 2: existing HOH z5(A, occ=0.65) at 1.80 A caps Site 2 from 0.55 to 0.34 (0.34 + 0.65 = 0.99 < 0.995)!
+            self.assertIn(acc[1]["altloc"], {"B", "a", "b"})
+            self.assertAlmostEqual(acc[1]["occ"], 0.34, places=2)
+
+            p_out = os.path.join(td, "pigeon_out.pdb")
+            _append_waters_to_pdb_preserving_lines(p_in, p_out, acc, default_chain_id="z")
+            v_pigeon = verify_altloc_tether(p_out)
+            self.assertEqual(v_pigeon["n_altloc_tether_viol"], 0)
+            self.assertEqual(v_pigeon["n_refmac_viol"], 0)
+
+            # With enforce_refmac_occ=False (--no-refmac-occ), raw occupancies (0.45, 0.55) are left uncapped:
+            acc_nocap, _ = resolve_water_altloc_tether(
+                st, st.cell, gemmi.SpaceGroup("P 1"), cands, min_occ=0.20, altloc_mode="auto", enforce_refmac_occ=False
+            )
+            self.assertAlmostEqual(acc_nocap[0]["occ"], 0.45, places=2)
+            self.assertAlmostEqual(acc_nocap[1]["occ"], 0.55, places=2)
+
+            # Verify CLI --altloc-mode altloc_tether end-to-end on 4-letter ensemble PDB:
+            p4 = os.path.join(td, "r4.pdb")
+            out4 = os.path.join(td, "pw4")
+            with open(p4, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(TestLowercaseAltlocAndUntangledEnsembleFixes._build_4letter_ab_lower_pdb(tangle_res2=False))
+            v_before = verify_altloc_tether(p4)
+            cli_main([
+                "place-waters", p4, out4, "--altloc-mode", "altloc_tether",
+                "--grid", "0.60", "--nconf", "4", "--min-occ", "0.15",
+            ])
+            v_after = verify_altloc_tether(f"{out4}_with_waters.pdb")
+            self.assertGreater(v_after["n_waters_active"], v_before["n_waters_active"])
+            self.assertEqual(v_after["n_altloc_tether_viol"], v_before["n_altloc_tether_viol"])
+            self.assertEqual(v_after["n_refmac_viol"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

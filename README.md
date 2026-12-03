@@ -92,7 +92,7 @@ surfnturf predict model.pdb out/solv_phys --hkl refme.mtz --bmob dry_a4 --ignore
 # Coordinate-only discrete hydration divot condensation + predicted crystallographic HOH PDB:
 surfnturf predict model.pdb out/solv_cond --hkl refme.mtz --condense on --divots-pdb out/pred_divots.pdb --ignore-waters
 
-# Place explicit HOH atoms (preserving lowercase a-z altlocs & tagging conformer-specific sites) + displaced FPART:
+# Place explicit HOH atoms (enforcing altloc_tether + Refmac occ-sum <= 0.99 compatibility & preserving a-z altlocs) + displaced FPART:
 surfnturf place-waters model.pdb out/pw --hkl refme.mtz --weights v3_kl --bmob wet_b5b
 ```
 

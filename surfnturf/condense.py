@@ -320,8 +320,9 @@ def condense_hydration_divots(
             return ""
         teth_dist = {t[0]: float(t[2]) for t in tether_alts}
         if gO_m is not None and M_g == len(alt_keys_sorted):
+            cand_pool = [t[0] for t in tether_alts] if tether_alts else [t[0] for t in open_alts]
             best_L = max(
-                (t[0] for t in open_alts),
+                cand_pool,
                 key=lambda L: (
                     round(float(gO_m[alt_to_idx[L], u_idx]), 6),
                     -abs(teth_dist.get(L, 6.0) - 2.80),
@@ -561,6 +562,11 @@ def condense_hydration_divots(
             for j_prev in disjoint_prev_indices:
                 accepted_asu[j_prev]["disordered_pair"] = True
 
+            gO_by_alt = (
+                {L: round(float(gO_m[i, u_idx]), 5) for i, L in enumerate(alt_keys_sorted)}
+                if (gO_m is not None and M_g == len(alt_keys_sorted) and len(alt_keys_sorted) > 0)
+                else {}
+            )
             accepted_asu.append({
                 "u_idx": int(u_idx),
                 "x_cart": x_cand,
@@ -570,6 +576,7 @@ def condense_hydration_divots(
                 "pose_mask": cand_pose_mask,
                 "altloc": altloc_tag,
                 "best_open_alt": alt_meta["best_open_alt"],
+                "gO_by_alt": gO_by_alt,
                 "clash_alts": alt_meta["clash_alts"],
                 "has_solute_clash": bool(len(alt_meta["clash_alts"]) > 0),
                 "all_protein_alt": bool(alt_meta["all_protein_alt"]),

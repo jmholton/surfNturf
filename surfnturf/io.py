@@ -16,6 +16,11 @@ from .bmob import (
     build_mobility_features, load_ensemble_with_bfac,
     reduce_mobility_features_to_asu, PhysicalBMobSpec, MultiBRenderer
 )
+from .altloc_tether import (
+    ALTLOC_TETHER_DEFAULT_MARGIN,
+    resolve_water_altloc_tether,
+    verify_altloc_tether,
+)
 from .reconnect import _HY36_DIGITS, _format_hy36_4, _parse_hy36_4
 
 
@@ -752,6 +757,8 @@ def place_explicit_waters_from_solvent(
     complete_h: bool = True,
     altloc_mode: str = "auto",
     min_b_init: float = 18.0,
+    refmac_occ: bool = True,
+    tether_margin: float = ALTLOC_TETHER_DEFAULT_MARGIN,
 ):
     """Place explicit `HOH` atoms at predicted hydration sites into `pdb_path` and write matched displaced continuum.
 
@@ -759,8 +766,9 @@ def place_explicit_waters_from_solvent(
     need full occupancy/B refinement in `FCALC` without over-sharpening unrefined `FPART` beads:
       1. Predicts multi-conformer hydration sites (`weights='v3_kl'` by default for conditional OZ + guanidinium forks)
          while preserving smooth continuous `solv_3d` (`weights='l2'` if preferred, or same `weights`).
-      2. Filters candidate sites against all existing `HOH/WAT/DOD` atoms across crystal symmetry (`>= min_dist_existing_wat`)
-         and uses full open-basin occupancy `occ_basin <= occ_cap` (preserving lowercase/uppercase altloc case).
+      2. Enforces `altloc_tether` (neighbor-altloc existence within `d_repel(O_wat, el) + tether_margin` from the
+         macromolecule or via same-altloc water-water H-bond BFS) and Refmac `occ-sum` compatibility (`q_wat + sum q_clash <= 0.99`,
+         zero same-altloc/blank solute clashes `< d_clash`, and zero `< 2.30 A` water overlaps).
       3. Writes `{out_prefix}_with_waters.pdb` (appending directly to `.pdb` inputs without altering any existing atom,
          chain, or lowercase `a-z` altloc), `{out_prefix}_bulk.ccp4` (with both existing and newly placed `HOH` cleanly
          displaced so `FCALC + FPART` never double-counts electrons), and optional `{out_prefix}_fpart.mtz`.
@@ -768,8 +776,10 @@ def place_explicit_waters_from_solvent(
     if os.path.isdir(str(pdb_path)):
         raise ValueError(f"place_explicit_waters_from_solvent requires a PDB/mmCIF file, got directory {pdb_path!r}")
     amode = str(altloc_mode or "auto").strip().lower()
-    if amode not in ("auto", "letter", "blank"):
-        raise ValueError(f"Invalid altloc_mode={altloc_mode!r}; expected 'auto', 'letter', or 'blank'")
+    if amode not in ("auto", "altloc_tether", "letter", "blank"):
+        raise ValueError(
+            f"Invalid altloc_mode={altloc_mode!r}; expected 'auto', 'altloc_tether', 'letter', or 'blank'"
+        )
 
     out_dir = os.path.dirname(os.path.abspath(out_prefix))
     if out_dir:
@@ -795,17 +805,6 @@ def place_explicit_waters_from_solvent(
         occ_b = float(rec.get("occ_basin", rec.get("occ", 0.0)))
         base_alt = str(rec.get("altloc", " ") or " ").strip()[:1]
         best_alt = str(rec.get("best_open_alt", "") or "").strip()[:1]
-        if amode == "blank":
-            chosen_alt = ""
-        elif amode == "letter":
-            chosen_alt = best_alt or base_alt
-        else:
-            if base_alt:
-                chosen_alt = base_alt
-            elif best_alt and (rec.get("all_protein_alt", False) or rec.get("has_solute_clash", False)):
-                chosen_alt = best_alt
-            else:
-                chosen_alt = ""
         raw_b = float(rec.get("B_iso", max(float(B_map), 15.0)))
         if min_b_val > 0.0:
             b_init = max(raw_b, min_b_val + 8.0 * (1.0 - min(max(occ_b, 0.0), 1.0)))
@@ -814,58 +813,39 @@ def place_explicit_waters_from_solvent(
         raw_cands.append({
             "xyz": np.asarray(rec["x_cart"], dtype=np.float64).copy(),
             "occ": occ_b,
+            "raw_b": raw_b,
             "b_iso": b_init,
-            "altloc": chosen_alt,
-            "clash_alts": set(rec.get("clash_alts", ())),
+            "base_alt": base_alt,
+            "preferred_alt": best_alt or base_alt,
+            "gO": float(rec.get("gO", 1.0)),
+            "gO_by_alt": rec.get("gO_by_alt", {}),
         })
 
     st = gemmi.read_structure(str(pdb_path))
-    exist_wx_list, exist_wo_list, exist_walt_list = [], [], []
-    for ch in st[0]:
-        for r in ch:
-            if r.name not in ("HOH", "WAT", "DOD"):
-                continue
-            for a in r:
-                if a.element.name in ("H", "D") or a.occ <= 0:
-                    continue
-                exist_wx_list.append(a.pos.tolist())
-                exist_wo_list.append(float(a.occ))
-                exist_walt_list.append(a.altloc.strip() if a.altloc != "\0" else "")
-    exist_wx = np.array(exist_wx_list, dtype=np.float64) if exist_wx_list else np.zeros((0, 3), dtype=np.float64)
-    exist_tree = None
-    SW_ex = None
-    Swi_ex = None
-    if len(exist_wx) > 0:
-        SW_ex, Swi_ex = grid.sym_expand(exist_wx, cutoff_A=float(min_dist_existing_wat) + 1.0, dedup_self=True)
-        if len(SW_ex) > 0:
-            exist_tree = cKDTree(SW_ex)
+    n_exist_active = sum(
+        1
+        for ch in st[0]
+        for r in ch
+        if r.name in ("HOH", "WAT", "DOD")
+        for a in r
+        if a.element.name not in ("H", "D") and a.occ > 0
+    ) if len(st) > 0 else 0
 
-    accepted = []
-    for cand in raw_cands:
-        if cand["occ"] < float(min_occ):
-            continue
-        xf = grid.F @ cand["xyz"]
-        xw = (xf - np.floor(xf)) @ grid.O.T
-        if exist_tree is not None:
-            close_ex = exist_tree.query_ball_point(xw, float(min_dist_existing_wat))
-            if close_ex:
-                c_alt = cand["altloc"]
-                c_clash_alts = cand["clash_alts"]
-                clash_ex = False
-                for k_ex in close_ex:
-                    d_ex = float(np.linalg.norm(SW_ex[k_ex] - xw))
-                    ex_alt = exist_walt_list[int(Swi_ex[k_ex])]
-                    # Only genuinely conformer-swapped waters (where ex_alt's solute conformer clashes with cand)
-                    # may sit 1.00 <= d_ex < min_dist_existing_wat apart; all other existing waters exclude min_dist_existing_wat.
-                    mutually_excl_swap = bool(
-                        d_ex >= 1.00 and c_alt and ex_alt and (c_alt != ex_alt) and (ex_alt in c_clash_alts)
-                    )
-                    if not mutually_excl_swap:
-                        clash_ex = True
-                        break
-                if clash_ex:
-                    continue
-        accepted.append(cand)
+    accepted, tether_stats = resolve_water_altloc_tether(
+        st=st,
+        cell=cell,
+        sg=sg,
+        raw_cands=raw_cands,
+        min_occ=float(min_occ),
+        min_dist_existing_wat=float(min_dist_existing_wat),
+        altloc_mode=amode,
+        enforce_refmac_occ=bool(refmac_occ),
+        tether_margin=float(tether_margin),
+    )
+    if min_b_val > 0.0:
+        for cand in accepted:
+            occ_c = min(max(float(cand["occ"]), 0.0), 1.0)
+            cand["b_iso"] = max(float(cand["raw_b"]), min_b_val + 8.0 * (1.0 - occ_c))
 
     out_pdb = f"{out_prefix}_with_waters.pdb"
     if str(pdb_path).lower().endswith((".pdb", ".ent")) and os.path.isfile(str(pdb_path)):
@@ -925,9 +905,13 @@ def place_explicit_waters_from_solvent(
         "solvent_ccp4": f"{out_prefix}_solvent.ccp4",
         "bulk_ccp4": f"{out_prefix}_bulk.ccp4",
         "fpart_mtz": fpart_path,
-        "n_existing_waters": int(len(exist_wx)),
+        "n_existing_waters": int(n_exist_active),
         "n_placed_waters": int(len(accepted)),
+        "n_shell1_placed": int(tether_stats["n_shell1_placed"]),
+        "n_shell2_placed": int(tether_stats["n_shell2_placed"]),
         "n_total_waters": int(len(all_wx)),
+        "altloc_mode": amode,
+        "refmac_occ": bool(refmac_occ),
         "r_displace_A": round(float(r_ex), 3),
         "displaced_electrons_cell": round(float(e_disp), 2),
     }

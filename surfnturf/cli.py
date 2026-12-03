@@ -1133,6 +1133,8 @@ def _cmd_place_waters(args):
         complete_h=(not args.no_complete_h),
         altloc_mode=args.altloc_mode,
         min_b_init=float(args.min_b),
+        refmac_occ=(not args.no_refmac_occ),
+        tether_margin=float(args.tether_margin),
     )
     print(json.dumps(info, indent=2))
 
@@ -1424,8 +1426,12 @@ def build_parser() -> argparse.ArgumentParser:
     spw.add_argument("--mode", default="auto", help="Ensemble mode ('auto', 'letters', 'reconnect', 'quantiles').")
     spw.add_argument("--min-occ", type=float, default=0.20, help="Minimum predicted site occupancy to place as explicit HOH (default: 0.20).")
     spw.add_argument("--min-dist-wat", type=float, default=2.20, help="Minimum crystal-symmetric distance (A) to existing HOH atoms (default: 2.20).")
-    spw.add_argument("--altloc-mode", default="auto", choices=["auto", "letter", "blank"],
-                     help="Altloc assignment for placed HOH ('auto' tags conformer-clashing or pure multi-letter ensemble waters with their strongest open conformer letter; 'letter' always tags; 'blank' forces blank; default: auto).")
+    spw.add_argument("--altloc-mode", default="auto", choices=["auto", "altloc_tether", "letter", "blank"],
+                     help="Altloc assignment rule for placed HOH ('auto'/'altloc_tether' enforces neighbor-altloc existence within d_repel+margin or same-altloc HOH BFS; 'letter' always tags with a tethered conformer letter; 'blank' forces blank; default: auto).")
+    spw.add_argument("--tether-margin", type=float, default=0.50,
+                     help="Margin in A beyond unshrunk vdW repelling distance d_repel(O_wat, el) for altloc_tether anchoring (default: 0.50).")
+    spw.add_argument("--no-refmac-occ", action="store_true",
+                     help="Disable Refmac compatibility occupancy-sum cap (q_wat + sum q_clash <= 0.99) and Refmac nonbond clash thresholds.")
     spw.add_argument("--min-b", type=float, default=18.0,
                      help="Initial B_iso floor in A^2 for newly placed unrefined HOH atoms (0 to disable; default: 18.0).")
     spw.add_argument("--chain", default="W", help="Chain ID for newly placed HOH residues when no water chain exists (default: W).")
