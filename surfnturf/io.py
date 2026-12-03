@@ -16,6 +16,156 @@ from .bmob import (
     build_mobility_features, load_ensemble_with_bfac,
     reduce_mobility_features_to_asu, PhysicalBMobSpec, MultiBRenderer
 )
+from .reconnect import _HY36_DIGITS, _format_hy36_4, _parse_hy36_4
+
+
+def _parse_hy36_5(s: str) -> int:
+    """Parse a 5-column PDB integer or hybrid-36 atom serial number."""
+    st = s.strip()
+    if not st:
+        return 0
+    if st.lstrip("-+").isdigit():
+        return int(st)
+    c0 = s[0]
+    if "A" <= c0 <= "Z":
+        val = 0
+        for ch in s:
+            idx = _HY36_DIGITS.find(ch)
+            if idx < 0 or idx >= 36:
+                return 0
+            val = val * 36 + idx
+        return val - 10 * (36 ** 4) + 100000
+    if "a" <= c0 <= "z":
+        val = 0
+        for ch in s:
+            idx = _HY36_DIGITS.find(ch.upper()) if ch.isdigit() else (_HY36_DIGITS.find(ch) - 26)
+            if idx < 0 or idx >= 36:
+                return 0
+            val = val * 36 + idx
+        return val - 10 * (36 ** 4) + 100000 + 26 * (36 ** 4)
+    return 0
+
+
+def _format_hy36_5(n: int) -> str:
+    """Format an integer atom serial into 5 PDB columns (hybrid-36 above 99999)."""
+    if -9999 <= n <= 99999:
+        return "%5d" % n
+    alphabet = _HY36_DIGITS[:36]
+    if n >= 100000:
+        v = n - 100000 + 10 * (36 ** 4)
+        if v >= 36 ** 5:
+            v = n - 100000 - 26 * (36 ** 4)
+            out = []
+            for _ in range(4):
+                v, r = divmod(v, 36)
+                out.append(alphabet[r].lower() if r >= 10 else alphabet[r])
+            out.append(_HY36_DIGITS[36 + v])
+            return "".join(reversed(out))
+        out = []
+        for _ in range(5):
+            v, r = divmod(v, 36)
+            out.append(alphabet[r])
+        return "".join(reversed(out))
+    return "%5d" % (n % 100000)
+
+
+def write_pdb_preserving_case(st: gemmi.Structure, out_path: str) -> None:
+    """Write `gemmi.Structure` to PDB while preserving lowercase altloc identifiers (`a-z`).
+
+    `gemmi.Structure.write_pdb()` calls `std::toupper(atom.altloc)` in C++, which folds `a-z` onto `A-Z`
+    and creates duplicate atom labels on >26-conformer ensembles (e.g. `A-Z` + `a-f`).
+    """
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    atoms_seq = [at for model in st for ch in model for res in ch for at in res]
+    has_non_upper = any(
+        at.altloc != "\0" and at.altloc.strip() and at.altloc != at.altloc.upper()
+        for at in atoms_seq
+    )
+    if not has_non_upper:
+        st.write_pdb(str(out_path))
+        return
+
+    raw_pdb = st.make_pdb_string()
+    fixed_lines = []
+    idx = 0
+    cur_alt = None
+    for line in raw_pdb.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and idx < len(atoms_seq):
+            at = atoms_seq[idx]
+            idx += 1
+            orig_alt = at.altloc[0] if (at.altloc != "\0" and at.altloc.strip()) else " "
+            cur_alt = orig_alt
+            if len(line) >= 17 and line[16] != orig_alt:
+                line = line[:16] + orig_alt + line[17:]
+        elif line.startswith("ANISOU") and cur_alt is not None:
+            if len(line) >= 17 and line[16] != cur_alt:
+                line = line[:16] + cur_alt + line[17:]
+        else:
+            cur_alt = None
+        fixed_lines.append(line)
+    with open(str(out_path), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(fixed_lines) + "\n")
+
+
+def _append_waters_to_pdb_preserving_lines(pdb_in_path: str, out_pdb_path: str, accepted_waters, default_chain_id: str = "W") -> None:
+    """Copy existing `.pdb` lines verbatim up to `END` and append newly placed `HETATM` `HOH` records preserving case."""
+    with open(str(pdb_in_path), "r", encoding="utf-8", errors="replace") as fh:
+        raw_lines = [ln.rstrip("\r\n") for ln in fh]
+
+    # Strip trailing END / blank lines so new HOH records sit cleanly before END
+    while raw_lines and (not raw_lines[-1].strip() or raw_lines[-1].startswith("END") and not raw_lines[-1].startswith("ENDMDL")):
+        raw_lines.pop()
+
+    has_endmdl = bool(raw_lines and raw_lines[-1].startswith("ENDMDL"))
+    insert_pos = (len(raw_lines) - 1) if has_endmdl else len(raw_lines)
+
+    max_serial = 0
+    wat_chain_col2 = None
+    max_wat_seq = 0
+    chain_fallback_col2 = (str(default_chain_id or "W")[:2]).rjust(2)
+    max_chain_seq = 0
+
+    for ln in raw_lines[:insert_pos]:
+        if ln.startswith(("ATOM  ", "HETATM", "ANISOU", "TER   ")) and len(ln) >= 11:
+            ser = _parse_hy36_5(ln[6:11])
+            if ser > max_serial:
+                max_serial = ser
+        if ln.startswith(("ATOM  ", "HETATM")) and len(ln) >= 26:
+            rname = ln[17:20].strip()
+            ch2 = ln[20:22]
+            seq_i = _parse_hy36_4(ln[22:26])
+            if rname in ("HOH", "WAT", "DOD"):
+                if wat_chain_col2 is None:
+                    wat_chain_col2 = ch2 if ch2.strip() else chain_fallback_col2
+                if seq_i > max_wat_seq:
+                    max_wat_seq = seq_i
+            if ch2 == chain_fallback_col2 and seq_i > max_chain_seq:
+                max_chain_seq = seq_i
+
+    use_ch2 = wat_chain_col2 if wat_chain_col2 is not None else chain_fallback_col2
+    base_seq = max(max_wat_seq, max_chain_seq if use_ch2 == chain_fallback_col2 else 0)
+
+    new_lines = []
+    for k, cand in enumerate(accepted_waters, start=1):
+        ser_s = _format_hy36_5(max_serial + k)
+        seq_s = _format_hy36_4(base_seq + k)
+        alt_c = (str(cand.get("altloc", "") or "")[:1]) or " "
+        x, y, z = float(cand["xyz"][0]), float(cand["xyz"][1]), float(cand["xyz"][2])
+        occ_v = float(cand["occ"])
+        b_v = min(max(float(cand["b_iso"]), -99.99), 999.99)
+        new_lines.append(
+            "%-6s%5s %-4s%1s%3s%2s%4s%1s   %8.3f%8.3f%8.3f%6.2f%6.2f          %2s"
+            % ("HETATM", ser_s, " O  ", alt_c, "HOH", use_ch2, seq_s, " ", x, y, z, occ_v, b_v, " O")
+        )
+
+    out_lines = raw_lines[:insert_pos] + new_lines + raw_lines[insert_pos:] + ["END"]
+    out_dir = os.path.dirname(os.path.abspath(out_pdb_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(str(out_pdb_path), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(out_lines) + "\n")
 
 
 def resolve_crystal_symmetry(cell: gemmi.UnitCell, sg_or_hm, source_desc: str = "<structure>"):
@@ -401,8 +551,8 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
                             bmob_preset: str = None, members_override=None, weights_override=None,
                             cell_override=None, sg_override=None, charges_override=None, complete_h: bool = True,
                             condense: str = "auto", divots_pdb_out: str = None, residual_bulk_out: str = None,
-                            bisos_override=None):
-    """Predict `(cell, sg, grid, members, want_3d, cannot_3d, solv_3d)` for any PDB/mmCIF or member directory."""
+                            bisos_override=None, return_divots: bool = False):
+    """Predict `(cell, sg, grid, members, want_3d, cannot_3d, solv_3d[, divot_recs])` for any PDB/mmCIF or member directory."""
     from .condense import condense_hydration_divots, write_predicted_divots_pdb
 
     spec, theta = load_saved_spec_and_theta(weights)
@@ -410,7 +560,8 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
     need_lp = bool(spec.use_lp)
     need_q = bool(spec.use_epol)
     do_condense = _resolve_condense_flag(condense, spec)
-    need_cond_pass = bool(do_condense or divots_pdb_out or residual_bulk_out)
+    need_cond_pass = bool(do_condense or divots_pdb_out or residual_bulk_out or return_divots)
+    divot_recs = []
 
     if bmob_preset is not None and (members_override is None or bisos_override is not None):
         if members_override is not None:
@@ -504,6 +655,8 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
                 write_ccp4(residual_bulk_out, res_bulk_3d, cell, sg)
             if do_condense:
                 solv_3d = solv_cond_3d
+        if return_divots:
+            return cell, sg, grid, members, want_3d, cannot_3d, solv_3d, divot_recs
         return cell, sg, grid, members, want_3d, cannot_3d, solv_3d
 
     charges = charges_override
@@ -576,6 +729,8 @@ def predict_maps_for_target(target_path: str, weights="l2", B_map: float = 5.0, 
             write_ccp4(residual_bulk_out, res_bulk_3d, cell, sg)
         if do_condense:
             solv_3d = solv_cond_3d
+    if return_divots:
+        return cell, sg, grid, members, want_3d, cannot_3d, solv_3d, divot_recs
     return cell, sg, grid, members, want_3d, cannot_3d, solv_3d
 
 
@@ -595,6 +750,8 @@ def place_explicit_waters_from_solvent(
     min_dist_existing_wat: float = 2.20,
     chain_id: str = "W",
     complete_h: bool = True,
+    altloc_mode: str = "auto",
+    min_b_init: float = 18.0,
 ):
     """Place explicit `HOH` atoms at predicted hydration sites into `pdb_path` and write matched displaced continuum.
 
@@ -603,68 +760,64 @@ def place_explicit_waters_from_solvent(
       1. Predicts multi-conformer hydration sites (`weights='v3_kl'` by default for conditional OZ + guanidinium forks)
          while preserving smooth continuous `solv_3d` (`weights='l2'` if preferred, or same `weights`).
       2. Filters candidate sites against all existing `HOH/WAT/DOD` atoms across crystal symmetry (`>= min_dist_existing_wat`)
-         and uses full open-basin occupancy `occ_basin <= occ_cap` (with altloc tag when appropriate).
-      3. Writes `{out_prefix}_with_waters.pdb`, `{out_prefix}_bulk.ccp4` (with both existing and newly placed `HOH`
-         cleanly displaced so `FCALC + FPART` never double-counts electrons), and optional `{out_prefix}_fpart.mtz`.
+         and uses full open-basin occupancy `occ_basin <= occ_cap` (preserving lowercase/uppercase altloc case).
+      3. Writes `{out_prefix}_with_waters.pdb` (appending directly to `.pdb` inputs without altering any existing atom,
+         chain, or lowercase `a-z` altloc), `{out_prefix}_bulk.ccp4` (with both existing and newly placed `HOH` cleanly
+         displaced so `FCALC + FPART` never double-counts electrons), and optional `{out_prefix}_fpart.mtz`.
     """
-    import tempfile
-
     if os.path.isdir(str(pdb_path)):
         raise ValueError(f"place_explicit_waters_from_solvent requires a PDB/mmCIF file, got directory {pdb_path!r}")
+    amode = str(altloc_mode or "auto").strip().lower()
+    if amode not in ("auto", "letter", "blank"):
+        raise ValueError(f"Invalid altloc_mode={altloc_mode!r}; expected 'auto', 'letter', or 'blank'")
 
     out_dir = os.path.dirname(os.path.abspath(out_prefix))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    with tempfile.NamedTemporaryFile(suffix=".pdb", delete=False) as tf:
-        tmp_div_pdb = tf.name
-    try:
-        cell, sg, grid, _, want_3d, cannot_3d, solv_3d = predict_maps_for_target(
-            pdb_path,
-            weights=weights,
-            B_map=B_map,
-            grid_spacing=grid_spacing,
-            exact_shape=exact_shape,
-            nconf=nconf,
-            mode=mode,
-            bmob_preset=bmob_preset,
-            complete_h=complete_h,
-            condense="off",
-            divots_pdb_out=tmp_div_pdb,
-        )
-        st_div = gemmi.read_structure(tmp_div_pdb)
-        raw_cands = []
-        # Parse OCC_BASIN from REMARK 3 lines written by write_predicted_divots_pdb
-        occ_basin_by_seq = {}
-        for rem in st_div.raw_remarks:
-            if "DIVOT " in rem and "OCC_BASIN=" in rem:
-                toks = rem.split()
-                try:
-                    d_idx = int(toks[toks.index("DIVOT") + 1])
-                    for tk in toks:
-                        if tk.startswith("OCC_BASIN="):
-                            occ_basin_by_seq[d_idx] = float(tk.split("=", 1)[1])
-                except (ValueError, IndexError):
-                    pass
-        if len(st_div) > 0:
-            for ch in st_div[0]:
-                for r in ch:
-                    for a in r:
-                        seq_i = int(r.seqid.num)
-                        alt_c = a.altloc.strip() if a.altloc != "\0" else ""
-                        occ_b = occ_basin_by_seq.get(seq_i, float(a.occ))
-                        raw_cands.append({
-                            "xyz": np.array([float(a.pos.x), float(a.pos.y), float(a.pos.z)], dtype=np.float64),
-                            "occ": float(occ_b),
-                            "b_iso": float(a.b_iso),
-                            "altloc": alt_c,
-                        })
-    finally:
-        if os.path.isfile(tmp_div_pdb):
-            try:
-                os.remove(tmp_div_pdb)
-            except OSError:
-                pass
+    cell, sg, grid, _, want_3d, cannot_3d, solv_3d, divot_recs = predict_maps_for_target(
+        pdb_path,
+        weights=weights,
+        B_map=B_map,
+        grid_spacing=grid_spacing,
+        exact_shape=exact_shape,
+        nconf=nconf,
+        mode=mode,
+        bmob_preset=bmob_preset,
+        complete_h=complete_h,
+        condense="off",
+        return_divots=True,
+    )
+
+    raw_cands = []
+    min_b_val = float(min_b_init)
+    for rec in divot_recs:
+        occ_b = float(rec.get("occ_basin", rec.get("occ", 0.0)))
+        base_alt = str(rec.get("altloc", " ") or " ").strip()[:1]
+        best_alt = str(rec.get("best_open_alt", "") or "").strip()[:1]
+        if amode == "blank":
+            chosen_alt = ""
+        elif amode == "letter":
+            chosen_alt = best_alt or base_alt
+        else:
+            if base_alt:
+                chosen_alt = base_alt
+            elif best_alt and (rec.get("all_protein_alt", False) or rec.get("has_solute_clash", False)):
+                chosen_alt = best_alt
+            else:
+                chosen_alt = ""
+        raw_b = float(rec.get("B_iso", max(float(B_map), 15.0)))
+        if min_b_val > 0.0:
+            b_init = max(raw_b, min_b_val + 8.0 * (1.0 - min(max(occ_b, 0.0), 1.0)))
+        else:
+            b_init = raw_b
+        raw_cands.append({
+            "xyz": np.asarray(rec["x_cart"], dtype=np.float64).copy(),
+            "occ": occ_b,
+            "b_iso": b_init,
+            "altloc": chosen_alt,
+            "clash_alts": set(rec.get("clash_alts", ())),
+        })
 
     st = gemmi.read_structure(str(pdb_path))
     exist_wx_list, exist_wo_list, exist_walt_list = [], [], []
@@ -697,56 +850,62 @@ def place_explicit_waters_from_solvent(
             close_ex = exist_tree.query_ball_point(xw, float(min_dist_existing_wat))
             if close_ex:
                 c_alt = cand["altloc"]
+                c_clash_alts = cand["clash_alts"]
                 clash_ex = False
                 for k_ex in close_ex:
                     d_ex = float(np.linalg.norm(SW_ex[k_ex] - xw))
                     ex_alt = exist_walt_list[int(Swi_ex[k_ex])]
-                    # Mutually exclusive non-blank altlocs ('A' vs 'B') may sit >= 1.00 A apart; same/blank altlocs require >= min_dist_existing_wat
-                    if d_ex < 1.00 or (not c_alt) or (not ex_alt) or (c_alt == ex_alt):
+                    # Only genuinely conformer-swapped waters (where ex_alt's solute conformer clashes with cand)
+                    # may sit 1.00 <= d_ex < min_dist_existing_wat apart; all other existing waters exclude min_dist_existing_wat.
+                    mutually_excl_swap = bool(
+                        d_ex >= 1.00 and c_alt and ex_alt and (c_alt != ex_alt) and (ex_alt in c_clash_alts)
+                    )
+                    if not mutually_excl_swap:
                         clash_ex = True
                         break
                 if clash_ex:
                     continue
         accepted.append(cand)
 
-    # Choose water chain & starting residue sequence number
-    wat_chain = None
-    max_seq = 0
-    for ch in st[0]:
-        for r in ch:
-            if r.seqid.num > max_seq and (ch.name == chain_id or r.name in ("HOH", "WAT", "DOD")):
-                max_seq = int(r.seqid.num)
-            if r.name in ("HOH", "WAT", "DOD") and wat_chain is None:
-                wat_chain = ch
-    if wat_chain is None:
-        for ch in st[0]:
-            if ch.name == chain_id:
-                wat_chain = ch
-                max_seq = max([int(r.seqid.num) for r in ch] or [0])
-                break
-    if wat_chain is None:
-        wat_chain = gemmi.Chain(str(chain_id) or "W")
-        st[0].add_chain(wat_chain)
-        wat_chain = st[0][-1]
-
-    for k, cand in enumerate(accepted, start=1):
-        res = gemmi.Residue()
-        res.name = "HOH"
-        res.seqid = gemmi.SeqId(max_seq + k, " ")
-        res.het_flag = "H"
-        at = gemmi.Atom()
-        at.name = "O"
-        at.element = gemmi.Element("O")
-        if cand["altloc"]:
-            at.altloc = cand["altloc"][:1]
-        at.pos = gemmi.Position(float(cand["xyz"][0]), float(cand["xyz"][1]), float(cand["xyz"][2]))
-        at.occ = round(float(cand["occ"]), 2)
-        at.b_iso = round(float(cand["b_iso"]), 2)
-        res.add_atom(at)
-        wat_chain.add_residue(res)
-
     out_pdb = f"{out_prefix}_with_waters.pdb"
-    st.write_pdb(out_pdb)
+    if str(pdb_path).lower().endswith((".pdb", ".ent")) and os.path.isfile(str(pdb_path)):
+        _append_waters_to_pdb_preserving_lines(pdb_path, out_pdb, accepted, default_chain_id=chain_id)
+    else:
+        wat_chain = None
+        max_seq = 0
+        for ch in st[0]:
+            for r in ch:
+                if r.seqid.num > max_seq and (ch.name == chain_id or r.name in ("HOH", "WAT", "DOD")):
+                    max_seq = int(r.seqid.num)
+                if r.name in ("HOH", "WAT", "DOD") and wat_chain is None:
+                    wat_chain = ch
+        if wat_chain is None:
+            for ch in st[0]:
+                if ch.name == chain_id:
+                    wat_chain = ch
+                    max_seq = max([int(r.seqid.num) for r in ch] or [0])
+                    break
+        if wat_chain is None:
+            wat_chain = gemmi.Chain(str(chain_id) or "W")
+            st[0].add_chain(wat_chain)
+            wat_chain = st[0][-1]
+
+        for k, cand in enumerate(accepted, start=1):
+            res = gemmi.Residue()
+            res.name = "HOH"
+            res.seqid = gemmi.SeqId(max_seq + k, " ")
+            res.het_flag = "H"
+            at = gemmi.Atom()
+            at.name = "O"
+            at.element = gemmi.Element("O")
+            if cand["altloc"]:
+                at.altloc = cand["altloc"][:1]
+            at.pos = gemmi.Position(float(cand["xyz"][0]), float(cand["xyz"][1]), float(cand["xyz"][2]))
+            at.occ = round(float(cand["occ"]), 2)
+            at.b_iso = round(float(cand["b_iso"]), 2)
+            res.add_atom(at)
+            wat_chain.add_residue(res)
+        write_pdb_preserving_case(st, out_pdb)
 
     all_wx, all_wo = extract_ordered_waters(out_pdb)
     bulk_3d, r_ex, e_disp = displace_ordered_waters(grid, solv_3d, all_wx, all_wo)

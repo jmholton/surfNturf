@@ -91,6 +91,9 @@ surfnturf predict model.pdb out/solv_phys --hkl refme.mtz --bmob dry_a4 --ignore
 
 # Coordinate-only discrete hydration divot condensation + predicted crystallographic HOH PDB:
 surfnturf predict model.pdb out/solv_cond --hkl refme.mtz --condense on --divots-pdb out/pred_divots.pdb --ignore-waters
+
+# Place explicit HOH atoms (preserving lowercase a-z altlocs & tagging conformer-specific sites) + displaced FPART:
+surfnturf place-waters model.pdb out/pw --hkl refme.mtz --weights v3_kl --bmob wet_b5b
 ```
 
 Use the resulting `out/solv_fpart.mtz` in `phenix.refine` (user bulk-solvent build):
@@ -201,7 +204,7 @@ All `v0.3.0` benchmarks below are computed at `nconf = 32` under one identical s
 
 ## Verification Suite
 
-Run all `59` analytical vs. central finite-difference gradient, symmetry, $F_{000}$ conservation, discrete divot condensation, vacuum-exact core, end-to-end unit-scale `phenix_k1` refinement, and zero-`R-free`-leakage checks:
+Run all `82` analytical vs. central finite-difference gradient, pose-pure ensemble superposition, symmetry, $F_{000}$ conservation, discrete divot condensation, explicit `place-waters` lowercase-altloc preservation, vacuum-exact core, end-to-end unit-scale `phenix_k1` refinement, and zero-`R-free`-leakage checks:
 
 ```bash
 surfnturf test

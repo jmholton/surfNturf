@@ -138,27 +138,42 @@ def _discover_c_compiler():
     return None
 
 
+def _nvcc_has_cufft_header(nvcc_bin: str) -> bool:
+    """Return True if the CUDA toolkit root of `nvcc_bin` (or `/usr/include`) provides `cufft.h`."""
+    tk_root = os.path.dirname(os.path.dirname(os.path.abspath(nvcc_bin)))
+    if os.path.isfile(os.path.join(tk_root, "include", "cufft.h")):
+        return True
+    if glob.glob(os.path.join(tk_root, "targets", "*", "include", "cufft.h")):
+        return True
+    if not sys.platform.startswith("win") and os.path.isfile("/usr/include/cufft.h"):
+        return True
+    return False
+
+
 def _discover_nvcc():
     env_nvcc = os.environ.get("SURFNTURF_NVCC", "").strip()
     if env_nvcc and os.path.isfile(env_nvcc) and os.access(env_nvcc, os.X_OK):
         return env_nvcc
+    candidates = []
     for env_root in ("CUDA_HOME", "CUDA_PATH"):
         root = os.environ.get(env_root, "").strip()
         if root:
-            cand = os.path.join(root, "bin", "nvcc.exe" if sys.platform.startswith("win") else "nvcc")
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
+            candidates.append(os.path.join(root, "bin", "nvcc.exe" if sys.platform.startswith("win") else "nvcc"))
     which_nv = shutil.which("nvcc")
     if which_nv:
-        return which_nv
+        candidates.append(which_nv)
     if not sys.platform.startswith("win"):
-        if os.path.isfile("/usr/local/cuda/bin/nvcc") and os.access("/usr/local/cuda/bin/nvcc", os.X_OK):
-            return "/usr/local/cuda/bin/nvcc"
-        cands = sorted(glob.glob("/usr/local/cuda-*/bin/nvcc"), reverse=True)
-        for c in cands:
-            if os.path.isfile(c) and os.access(c, os.X_OK):
-                return c
-    return None
+        candidates.append("/usr/local/cuda/bin/nvcc")
+        candidates.extend(sorted(glob.glob("/usr/local/cuda-*/bin/nvcc"), reverse=True))
+    valid_exes = []
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK) and c not in valid_exes:
+            valid_exes.append(c)
+    # Prefer a complete CUDA toolkit providing cufft.h over stripped conda/phenix nvcc wrappers lacking cuFFT headers
+    for c in valid_exes:
+        if _nvcc_has_cufft_header(c):
+            return c
+    return valid_exes[0] if valid_exes else None
 
 
 def _detect_gpu_archs():

@@ -31,6 +31,7 @@ from .field import (
     ASUGrid, WaterFieldSpec, DatasetBundle, RHO_BULK, N_CAGE,
     R_MIN, DR, N_KNOTS, R_CUT, RH_MIN, DRH, N_HKNOTS, RH_CUT, ACCEPTOR_TYPES,
     _COMPACT_IONS, _LARGE_POLAR_IONS, _DEFAULT_CLASS_Q, _bspline_weights, _validate_ensemble_mode,
+    _is_untangled_letters_ensemble,
     _gemmi_chain_icode, _compute_epol_additive_terms, _epol_features_from_additive,
     _compute_cage_and_pin_additive, _cage_and_pin_from_additive, _reduce_pin_and_near_asu,
     eval_bintr_asu_and_pullback, softplus, classify_conformer_atoms, compute_pmf_density_with_pullback,
@@ -264,13 +265,8 @@ def load_ensemble_with_bfac(path_or_dir, nconf=32, two_type_heavy_only=False, mo
 
     first_alt = sorted(all_alts)[0] if all_alts else ''
     q_first_vals = [qf for (l0, qf) in split_q_first if l0 == first_alt]
-    letters_auto_safe = (
-        bool(all_alts)
-        and all_alts.issubset({'A', 'B'})
-        and (not has_partial_blank_hv)
-        and (not has_sub_unit_alt)
-        and all(s == all_alts for s in split_res_sets)
-        and (len(q_first_vals) <= 1 or (max(q_first_vals) - min(q_first_vals)) <= 0.08)
+    letters_auto_safe = _is_untangled_letters_ensemble(
+        st, all_alts, has_partial_blank_hv, has_sub_unit_alt, split_res_sets, q_first_vals, nconf
     )
     use_letters = (mode == 'letters') or (mode == 'auto' and letters_auto_safe)
     if use_letters and all_alts:

@@ -307,15 +307,41 @@ def condense_hydration_divots(
                 alt_hv_trees[str(alt_L)] = (float(occ_L), cKDTree(SX_al) if len(SX_al) > 0 else None)
             else:
                 alt_hv_trees[str(alt_L)] = (float(occ_L), None)
+    alt_keys_sorted = sorted(alt_hv_trees.keys())
+    alt_to_idx = {k: i for i, k in enumerate(alt_keys_sorted)}
+    all_protein_alt = bool(
+        pdb_alt_hv is not None
+        and (pdb_alt_hv.get("blank") is None or len(pdb_alt_hv.get("blank")) == 0)
+        and len(alt_keys_sorted) >= 2
+    )
+
+    def _pick_best_open_alt(open_alts, tether_alts, u_idx: int) -> str:
+        if not open_alts:
+            return ""
+        teth_dist = {t[0]: float(t[2]) for t in tether_alts}
+        if gO_m is not None and M_g == len(alt_keys_sorted):
+            best_L = max(
+                (t[0] for t in open_alts),
+                key=lambda L: (
+                    round(float(gO_m[alt_to_idx[L], u_idx]), 6),
+                    -abs(teth_dist.get(L, 6.0) - 2.80),
+                ),
+            )
+            return str(best_L)[:1]
+        if tether_alts:
+            best_L = min(tether_alts, key=lambda t: abs(float(t[2]) - 2.80))[0]
+            return str(best_L)[:1]
+        return str(open_alts[0][0])[:1]
 
     def _check_solute_clearance(x_pt, u_idx: int, pass_id: int):
-        """Return `(ok, altloc_char, occ_cap, active_pose_mask)` checking per-pose clearance & active tethering."""
+        """Return `(ok, altloc_char, occ_cap, active_pose_mask, alt_meta)` checking per-pose clearance & tethering."""
+        empty_meta = {"best_open_alt": "", "clash_alts": [], "all_protein_alt": all_protein_alt}
         xf = grid.F @ np.asarray(x_pt, dtype=np.float64)
         xw = (xf - np.floor(xf)) @ grid.O.T
         if blank_hv_tree is not None:
             d_bl, _ = blank_hv_tree.query(xw)
             if float(d_bl) < d_sol_cut:
-                return False, " ", 0.0, None
+                return False, " ", 0.0, None, empty_meta
 
         open_conf_w = 1.0
         active_pose_mask = None
@@ -335,7 +361,7 @@ def condense_hydration_divots(
                         w_acc += wm
             open_conf_w = w_acc
             if open_conf_w < 0.12:
-                return False, " ", 0.0, None
+                return False, " ", 0.0, None, empty_meta
             active_pose_mask = open_mask
             if gO_m is not None and M_g == n_c and n_c > 1:
                 g_thr = 1.22 if pass_id == 1 else 0.95
@@ -350,7 +376,8 @@ def condense_hydration_divots(
             open_alts = []
             clash_alts = []
             tether_alts = []
-            for alt_L, (occ_L, tr_L) in sorted(alt_hv_trees.items()):
+            for alt_L in alt_keys_sorted:
+                occ_L, tr_L = alt_hv_trees[alt_L]
                 if tr_L is None:
                     open_alts.append((alt_L, occ_L))
                 else:
@@ -362,18 +389,25 @@ def condense_hydration_divots(
                             tether_alts.append((alt_L, occ_L, dL_f))
                     else:
                         clash_alts.append(alt_L)
+            best_open_L = _pick_best_open_alt(open_alts, tether_alts, u_idx)
+            alt_meta = {
+                "best_open_alt": best_open_L,
+                "clash_alts": clash_alts,
+                "all_protein_alt": all_protein_alt,
+            }
             if not open_alts:
                 # Allow vacancy-conformer sites when sum(alt occs) < 1 leaves open_conf_w >= 0.12
                 if open_conf_w < 0.12:
-                    return False, " ", 0.0, active_pose_mask
-                return True, " ", float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask
+                    return False, " ", 0.0, active_pose_mask, alt_meta
+                return True, " ", float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask, alt_meta
             if clash_alts:
                 sum_open_alt = float(sum(t[1] for t in open_alts))
                 eff_cap = open_conf_w if conf_hv_trees else sum_open_alt
                 # Assign explicit single-letter altloc when a unique open altloc exists (e.g. A/B split);
-                # when multiple altlocs are open (e.g. 15/16 open Arg rotamers), keep blank altloc with total open occ_cap.
+                # when multiple altlocs are open (e.g. 15/16 open Arg rotamers), keep blank altloc in condense
+                # while recording `best_open_alt` & `clash_alts` for explicit water placement (`place-waters`).
                 tag_char = str(open_alts[0][0])[:1] if len(open_alts) == 1 else " "
-                return True, tag_char, float(np.clip(eff_cap, 0.05, 1.0)), active_pose_mask
+                return True, tag_char, float(np.clip(eff_cap, 0.05, 1.0)), active_pose_mask, alt_meta
             if (
                 active_pose_mask is not None
                 and not np.all(active_pose_mask)
@@ -385,9 +419,10 @@ def condense_hydration_divots(
                 if len(best_teth) == 1:
                     # Swinging sidechain (no steric clash, but a single altloc tethers this water while others swung away)
                     tag_char = str(best_teth[0][0])[:1]
-                    return True, tag_char, float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask
+                    return True, tag_char, float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask, alt_meta
+            return True, " ", float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask, alt_meta
 
-        return True, " ", float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask
+        return True, " ", float(np.clip(open_conf_w, 0.05, 1.0)), active_pose_mask, empty_meta
 
     # 1. Support-normalized smooth background envelope (~2.9 A FWHM, R=3 A baseline analog)
     G_bg = np.exp(-float(B_bg) * grid.stol2)
@@ -489,7 +524,7 @@ def condense_hydration_divots(
                 has_disordered_self_mate = bool(np.any((self_ds >= 1.65) & (self_ds < float(d_oo_min))))
 
             # G7: Post-polish solute heavy-atom clash guard & active-pose mask
-            sol_ok, altloc_tag, occ_cap_sol, cand_pose_mask = _check_solute_clearance(x_cand, int(u_idx), int(pass_id))
+            sol_ok, altloc_tag, occ_cap_sol, cand_pose_mask, alt_meta = _check_solute_clearance(x_cand, int(u_idx), int(pass_id))
             if not sol_ok:
                 continue
 
@@ -534,6 +569,10 @@ def condense_hydration_divots(
                 "disordered_self_mate": bool(has_disordered_self_mate),
                 "pose_mask": cand_pose_mask,
                 "altloc": altloc_tag,
+                "best_open_alt": alt_meta["best_open_alt"],
+                "clash_alts": alt_meta["clash_alts"],
+                "has_solute_clash": bool(len(alt_meta["clash_alts"]) > 0),
+                "all_protein_alt": bool(alt_meta["all_protein_alt"]),
                 "occ_cap": float(occ_cap_sol),
                 "pass_id": int(pass_id),
                 "lam_iso": float(lam_iso),
@@ -802,8 +841,6 @@ def write_predicted_divots_pdb(path: str, cell: gemmi.UnitCell, sg: gemmi.SpaceG
         )
     model.add_chain(chain)
     st.add_model(model)
-    out_dir = os.path.dirname(os.path.abspath(path))
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    st.write_pdb(str(path))
+    from .io import write_pdb_preserving_case
+    write_pdb_preserving_case(st, str(path))
     return len(divot_records)

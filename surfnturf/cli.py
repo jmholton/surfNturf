@@ -1131,6 +1131,8 @@ def _cmd_place_waters(args):
         min_dist_existing_wat=float(args.min_dist_wat),
         chain_id=args.chain,
         complete_h=(not args.no_complete_h),
+        altloc_mode=args.altloc_mode,
+        min_b_init=float(args.min_b),
     )
     print(json.dumps(info, indent=2))
 
@@ -1422,6 +1424,10 @@ def build_parser() -> argparse.ArgumentParser:
     spw.add_argument("--mode", default="auto", help="Ensemble mode ('auto', 'letters', 'reconnect', 'quantiles').")
     spw.add_argument("--min-occ", type=float, default=0.20, help="Minimum predicted site occupancy to place as explicit HOH (default: 0.20).")
     spw.add_argument("--min-dist-wat", type=float, default=2.20, help="Minimum crystal-symmetric distance (A) to existing HOH atoms (default: 2.20).")
+    spw.add_argument("--altloc-mode", default="auto", choices=["auto", "letter", "blank"],
+                     help="Altloc assignment for placed HOH ('auto' tags conformer-clashing or pure multi-letter ensemble waters with their strongest open conformer letter; 'letter' always tags; 'blank' forces blank; default: auto).")
+    spw.add_argument("--min-b", type=float, default=18.0,
+                     help="Initial B_iso floor in A^2 for newly placed unrefined HOH atoms (0 to disable; default: 18.0).")
     spw.add_argument("--chain", default="W", help="Chain ID for newly placed HOH residues when no water chain exists (default: W).")
     spw.add_argument("--no-complete-h", action="store_true", help="Disable automatic riding-hydrogen completion.")
     spw.set_defaults(func=_cmd_place_waters)

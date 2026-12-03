@@ -1651,14 +1651,11 @@ def apply_confident_chemistry_to_pdb(pdb_in_path: str, pdb_out_path: str, site_b
     """Write `pdb_out_path` applying high-confidence `ASN/GLN` 180-deg flips, `HIS` ring flips & tautomers,
     C-terminal `COO- <-> -CONH2` conversions, and `REMARK 3` chemistry annotations (single- and multi-altloc).
     """
-    from .io import _sample_structure_for_target
+    from .io import _sample_structure_for_target, write_pdb_preserving_case
     st = _sample_structure_for_target(str(pdb_in_path))
     applied = []
     if site_basis is None or site_probs is None or len(st) == 0:
-        out_dir = os.path.dirname(os.path.abspath(pdb_out_path))
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        st.write_pdb(str(pdb_out_path))
+        write_pdb_preserving_case(st, str(pdb_out_path))
         return applied
 
     st_has_h = any(
@@ -1902,10 +1899,7 @@ def apply_confident_chemistry_to_pdb(pdb_in_path: str, pdb_out_path: str, site_b
             f"REMARK   3 SURFNTURF CHEMFIT {rec['res_tag']} {rec['from_state']} -> {rec['to_state']} "
             f"(p={rec['posterior']:.3f}, prior={rec['prior']:.3f})"
         )
-    out_dir = os.path.dirname(os.path.abspath(pdb_out_path))
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    st.write_pdb(str(pdb_out_path))
+    write_pdb_preserving_case(st, str(pdb_out_path))
     return applied
 
 

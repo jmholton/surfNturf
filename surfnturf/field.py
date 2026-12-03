@@ -959,6 +959,79 @@ def _validate_ensemble_mode(mode: str) -> str:
     )
 
 
+def _is_untangled_letters_ensemble(st, all_alts, has_partial_blank_hv, has_sub_unit_alt,
+                                   split_res_sets, q_first_vals, nconf) -> bool:
+    """Return True when `mode='auto'` can safely take altloc letters directly without `reconnect`.
+
+    Covers:
+      1. Classic uniform 2-state ('A'/'B') splits where every split residue shares the same letters & occupancy ratio.
+      2. Already-untangled whole-molecule N-letter ensembles (e.g. `refine32` / `pseudo32` with `A-Z, a-f`, `len == nconf`)
+         where every non-water residue carries the full letter set at uniform per-letter occupancies and all consecutive
+         intra-letter peptide `C(i, L)-N(i+1, L)` bonds are closed (`<= 1.65 A`, rejecting shuffled/tangled models).
+    """
+    if (
+        not all_alts
+        or has_partial_blank_hv
+        or has_sub_unit_alt
+        or not split_res_sets
+        or not all(s == all_alts for s in split_res_sets)
+        or (len(q_first_vals) > 1 and (max(q_first_vals) - min(q_first_vals)) > 0.08)
+    ):
+        return False
+    if all_alts.issubset({'A', 'B'}):
+        return True
+    if len(all_alts) != int(nconf):
+        return False
+
+    occ_by_L = {L: [] for L in all_alts}
+    for ch in st[0]:
+        prev_seq = None
+        prev_c = {}
+        for r in ch:
+            if r.name in ('HOH', 'WAT', 'DOD'):
+                continue
+            r_hv_occ = {}
+            cur_n = {}
+            cur_c = {}
+            for a in r:
+                if a.occ <= 0 or a.element.name in ('H', 'D'):
+                    continue
+                alt_s = a.altloc.strip() if a.altloc != '\0' else ''
+                if not alt_s:
+                    return False
+                r_hv_occ.setdefault(alt_s, []).append(float(a.occ))
+                anm = a.name.strip()
+                if anm == 'N':
+                    cur_n[alt_s] = (float(a.pos.x), float(a.pos.y), float(a.pos.z))
+                elif anm == 'C':
+                    cur_c[alt_s] = (float(a.pos.x), float(a.pos.y), float(a.pos.z))
+            if set(r_hv_occ.keys()) != all_alts:
+                return False
+            tot_q = sum(float(np.mean(v)) for v in r_hv_occ.values())
+            if tot_q <= 1e-6:
+                return False
+            for L, vals in r_hv_occ.items():
+                occ_by_L[L].append(float(np.mean(vals)) / tot_q)
+
+            seq_num = int(r.seqid.num)
+            icode = r.seqid.icode if r.seqid.icode != '\0' else ' '
+            if prev_seq is not None and seq_num == prev_seq + 1 and icode == ' ' and prev_c and cur_n:
+                for L in all_alts:
+                    p_c = prev_c.get(L)
+                    p_n = cur_n.get(L)
+                    if p_c is not None and p_n is not None:
+                        d2 = (p_c[0] - p_n[0]) ** 2 + (p_c[1] - p_n[1]) ** 2 + (p_c[2] - p_n[2]) ** 2
+                        if d2 > 1.65 ** 2:
+                            return False
+            prev_seq = seq_num if icode == ' ' else None
+            prev_c = cur_c
+
+    for vals in occ_by_L.values():
+        if len(vals) > 1 and (max(vals) - min(vals)) > 0.08:
+            return False
+    return True
+
+
 def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
                   return_weights=False, use_lp=False, return_charges=False, complete_h=True):
     """Load either a directory of member PDBs (m*.pdb) or a multi-altloc PDB/mmCIF."""
@@ -1078,13 +1151,8 @@ def load_ensemble(path_or_dir, nconf=32, two_type_heavy_only=False, mode='auto',
 
     first_alt = sorted(all_alts)[0] if all_alts else ''
     q_first_vals = [qf for (l0, qf) in split_q_first if l0 == first_alt]
-    letters_auto_safe = (
-        bool(all_alts)
-        and all_alts.issubset({'A', 'B'})
-        and (not has_partial_blank_hv)
-        and (not has_sub_unit_alt)
-        and all(s == all_alts for s in split_res_sets)
-        and (len(q_first_vals) <= 1 or (max(q_first_vals) - min(q_first_vals)) <= 0.08)
+    letters_auto_safe = _is_untangled_letters_ensemble(
+        st, all_alts, has_partial_blank_hv, has_sub_unit_alt, split_res_sets, q_first_vals, nconf
     )
     use_letters = (mode == 'letters') or (mode == 'auto' and letters_auto_safe)
     if use_letters and all_alts:

@@ -793,5 +793,162 @@ class TestPosePureEnsemblePhysics(unittest.TestCase):
         self.assertAlmostEqual(float(h_tyr[2]), 5.0, places=12)
 
 
+class TestLowercaseAltlocAndUntangledEnsembleFixes(unittest.TestCase):
+    """Verify v0.4.1 fixes: lowercase `a-z` altloc & chain `z` preservation, conformer altloc tagging, B floor, and untangled N-letter auto mode."""
+
+    @staticmethod
+    def _build_4letter_ab_lower_pdb(tangle_res2: bool = False) -> str:
+        # 4 conformers: 'A', 'B', 'a', 'b' (occ=0.2500 each) + existing lowercase-chain 'z' waters with lowercase altlocs 'p', 'w'
+        lines = ["CRYST1   18.000   18.000   18.000  90.00  90.00  90.00 P 1           1"]
+        shifts = {"A": (0.00, 0.00, 0.00), "B": (0.08, -0.05, 0.04), "a": (-0.07, 0.06, -0.04), "b": (0.12, 0.10, 0.06)}
+        res1_base = [
+            ("N", "N", (5.000, 9.000, 9.000)),
+            ("CA", "C", (6.200, 9.800, 9.000)),
+            ("C", "C", (7.450, 9.000, 9.000)),
+            ("O", "O", (7.450, 7.770, 9.000)),
+            ("CB", "C", (6.200, 10.750, 10.200)),
+            ("CG", "C", (6.200, 12.200, 9.850)),
+            ("OD1", "O", (5.200, 12.750, 9.350)),
+            ("OD2", "O", (7.220, 12.850, 10.120)),
+        ]
+        res2_base = [
+            ("N", "N", (8.560, 9.730, 9.000)),  # |C(1) - N(2)| = sqrt(1.11^2 + 0.73^2) = 1.328 A
+            ("CA", "C", (9.880, 9.120, 9.000)),
+            ("C", "C", (10.950, 10.200, 9.000)),
+            ("O", "O", (12.150, 9.920, 9.000)),
+            ("CB", "C", (10.050, 8.220, 7.770)),
+            ("OG", "O", (9.800, 8.950, 6.580)),
+        ]
+        ser = 0
+        for L in ("A", "B", "a", "b"):
+            dx, dy, dz = shifts[L]
+            for nm, el, (x, y, z) in res1_base:
+                ser += 1
+                lines.append(
+                    f"ATOM  {ser:5d} {(' ' + nm).ljust(4)}{L}ASP A   1    {x+dx:8.3f}{y+dy:8.3f}{z+dz:8.3f}0.2500 11.20           {el:>2s}"
+                )
+        for L in ("A", "B", "a", "b"):
+            # If tangle_res2=True, displace residue 2's 'a' by +2.4 A and 'A' by -2.4 A so C(1,A)-N(2,A) breaks (> 2.5 A)!
+            if tangle_res2 and L == "A":
+                dx, dy, dz = (-2.40, 0.00, 0.00)
+            elif tangle_res2 and L == "a":
+                dx, dy, dz = (2.40, 0.00, 0.00)
+            else:
+                dx, dy, dz = shifts[L]
+            for nm, el, (x, y, z) in res2_base:
+                ser += 1
+                lines.append(
+                    f"ATOM  {ser:5d} {(' ' + nm).ljust(4)}{L}SER A   2    {x+dx:8.3f}{y+dy:8.3f}{z+dz:8.3f}0.2500 12.40           {el:>2s}"
+                )
+        # Existing chain-'z' waters with lowercase altlocs ('p', 'w') and 4-decimal occupancies
+        lines.append("HETATM  101  O  pHOH z   7       2.100   2.200   2.3000.3600  4.92           O")
+        lines.append("HETATM  102  O  wHOH z  29      15.200  15.100  15.3000.3000  5.80           O")
+        lines.append("END")
+        return "\n".join(lines) + "\n"
+
+    def test_place_waters_preserves_lowercase_altlocs_and_chain_z_verbatim(self):
+        from surfnturf.condense import write_predicted_divots_pdb
+        from surfnturf.io import write_pdb_preserving_case
+
+        pdb_txt = self._build_4letter_ab_lower_pdb(tangle_res2=False)
+        orig_non_end = [ln for ln in pdb_txt.splitlines() if ln.strip() and not ln.startswith("END")]
+
+        with tempfile.TemporaryDirectory() as td:
+            in_pdb = os.path.join(td, "r4_now.pdb")
+            out_pref = os.path.join(td, "pw")
+            with open(in_pdb, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(pdb_txt)
+
+            info = place_explicit_waters_from_solvent(
+                in_pdb, out_pref, weights="v3_kl", bmob_preset="wet_b5b",
+                grid_spacing=0.60, nconf=4, min_occ=0.15,
+            )
+            self.assertGreaterEqual(info["n_placed_waters"], 1)
+            self.assertEqual(info["n_existing_waters"], 2)
+            self.assertEqual(info["n_total_waters"], 2 + info["n_placed_waters"])
+
+            with open(info["out_pdb"], "r", encoding="utf-8") as fh:
+                out_lines = [ln.rstrip("\r\n") for ln in fh if ln.strip()]
+
+            # 1. Every original protein & water line before the appended waters is preserved byte-for-byte!
+            self.assertEqual(out_lines[:len(orig_non_end)], orig_non_end)
+            self.assertEqual(out_lines[-1], "END")
+            added_lines = out_lines[len(orig_non_end):-1]
+            self.assertEqual(len(added_lines), info["n_placed_waters"])
+
+            # 2. Zero duplicate (chain, seqnum, icode, atom_name, altloc) labels across the entire output PDB!
+            seen_labels = set()
+            for ln in out_lines:
+                if ln.startswith(("ATOM  ", "HETATM")):
+                    lbl = (ln[20:22], ln[22:26], ln[26], ln[12:16].strip(), ln[16])
+                    self.assertNotIn(lbl, seen_labels, f"Duplicate atom label {lbl} in {ln!r}")
+                    seen_labels.add(lbl)
+
+            # 3. Newly placed waters inherit chain ' z', get valid conformer altloc in {'A','B','a','b'}, and B >= 18 A^2!
+            for ln in added_lines:
+                self.assertTrue(ln.startswith("HETATM"))
+                self.assertEqual(ln[17:20], "HOH")
+                self.assertEqual(ln[20:22], " z")
+                self.assertIn(ln[16], {"A", "B", "a", "b"})
+                self.assertGreaterEqual(float(ln[60:66]), 18.0)
+
+            # 4. Also verify write_pdb_preserving_case & write_predicted_divots_pdb preserve lowercase altlocs 'a'..'z'
+            st_check = gemmi.read_structure(in_pdb)
+            rt_pdb = os.path.join(td, "roundtrip.pdb")
+            write_pdb_preserving_case(st_check, rt_pdb)
+            st_rt = gemmi.read_structure(rt_pdb)
+            alts_rt = {
+                a.altloc for ch in st_rt[0] for r in ch for a in r if a.altloc != "\0" and a.altloc.strip()
+            }
+            self.assertEqual(alts_rt, {"A", "B", "a", "b", "p", "w"})
+
+            div_pdb = os.path.join(td, "divots_low.pdb")
+            write_predicted_divots_pdb(
+                div_pdb, st_check.cell, gemmi.SpaceGroup("P 1"),
+                [{"x_cart": [4.0, 4.0, 4.0], "occ": 0.31, "occ_basin": 0.42, "B_iso": 19.5, "eta": 0.7, "altloc": "e"}],
+            )
+            st_dv = gemmi.read_structure(div_pdb)
+            self.assertEqual(st_dv[0][0][0][0].altloc, "e")
+
+    def test_untangled_vs_tangled_multiletter_auto_mode_and_pose_mean_identity(self):
+        from surfnturf.field import _is_untangled_letters_ensemble
+
+        untangled_txt = self._build_4letter_ab_lower_pdb(tangle_res2=False)
+        tangled_txt = self._build_4letter_ab_lower_pdb(tangle_res2=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_unt = os.path.join(td, "unt4.pdb")
+            p_tan = os.path.join(td, "tan4.pdb")
+            with open(p_unt, "w", encoding="utf-8", newline="\n") as f:
+                f.write(untangled_txt)
+            with open(p_tan, "w", encoding="utf-8", newline="\n") as f:
+                f.write(tangled_txt)
+
+            st_u = gemmi.read_structure(p_unt)
+            st_t = gemmi.read_structure(p_tan)
+            alts4 = {"A", "B", "a", "b"}
+            self.assertTrue(_is_untangled_letters_ensemble(st_u, alts4, False, False, [alts4, alts4], [0.25, 0.25], 4))
+            self.assertFalse(_is_untangled_letters_ensemble(st_t, alts4, False, False, [alts4, alts4], [0.25, 0.25], 4))
+
+            # On untangled 4-letter ensemble ('A','B','a','b'), mode='auto' matches exact mean of single-letter --alt maps!
+            _, _, _, mem_auto, want_all, _, solv_all = predict_maps_for_target(
+                p_unt, weights="v3_kl", B_map=8.0, grid_spacing=0.65, nconf=4, mode="auto"
+            )
+            self.assertEqual(len(mem_auto), 4)
+            want_letters = []
+            solv_letters = []
+            for L in ("A", "B", "a", "b"):
+                _, _, _, _, wl, _, sl = predict_maps_for_target(
+                    p_unt, weights="v3_kl", B_map=8.0, grid_spacing=0.65, alt=L
+                )
+                want_letters.append(wl)
+                solv_letters.append(sl)
+            mean_solv_letters = np.mean(solv_letters, axis=0)
+            np.testing.assert_allclose(want_all, np.mean(want_letters, axis=0), rtol=1e-13, atol=1e-13)
+            pos_m = (solv_all > 1e-3) & np.all(np.asarray(solv_letters) > 1e-3, axis=0)
+            np.testing.assert_allclose(solv_all[pos_m], mean_solv_letters[pos_m], rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(solv_all, mean_solv_letters, rtol=1e-12, atol=5e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

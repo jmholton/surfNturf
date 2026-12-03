@@ -1,6 +1,6 @@
 """surfNturf: Differentiable multi-conformer crystal hydration (Surf), conformer reconnection (Turf), 3D water mobility B(x), and X-ray solvent modelling."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from .data import get_pretrained_weights_path, load_bmob_phys_preset
 from .accel import available_backends, backend_info, get_backend, set_backend, use_backend
